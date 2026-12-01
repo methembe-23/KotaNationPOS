@@ -1048,6 +1048,37 @@ export function upsertSyncedUserForOfflineLogin(
   return merged;
 }
 
+export function removeSyncedUserForOfflineLogin(userRecord: {
+  id?: number;
+  email?: string;
+  username?: string;
+  name?: string;
+}): any[] {
+  let existing: any[] = [];
+  try {
+    const raw = safeStorage.getItem("synced_users");
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) existing = parsed;
+  } catch {
+    existing = [];
+  }
+  const targetId = userRecord.id != null ? Number(userRecord.id) : null;
+  const targetEmail = String(userRecord.email || "").trim().toLowerCase();
+  const targetKey = normalizeUsernameKey(
+    userRecord.username || userRecord.name || userRecord.email || "",
+  );
+  const filtered = existing.filter((u) => {
+    if (targetId != null && Number(u.id) === targetId) return false;
+    const ue = String(u.email || "").trim().toLowerCase();
+    if (targetEmail && ue === targetEmail) return false;
+    const uk = normalizeUsernameKey(u.username || u.name || u.email || "");
+    if (targetKey && uk === targetKey) return false;
+    return true;
+  });
+  safeStorage.setItem("synced_users", JSON.stringify(filtered));
+  return filtered;
+}
+
 export async function syncAllStaffForOfflineLogin(options?: {
   replaceExisting?: boolean;
 }): Promise<any[]> {
@@ -1110,11 +1141,15 @@ export async function syncAllStaffForOfflineLogin(options?: {
         if (Array.isArray(existing) && existing.length > 0) {
           const map = new Map<string, any>();
           for (const u of existing) {
-            const k = String(u.email || u.username || u.id).trim().toLowerCase();
+            const k =
+              normalizeUsernameKey(u.username || u.name || u.email) ||
+              String(u.email || u.username || u.id).trim().toLowerCase();
             if (k) map.set(k, u);
           }
           for (const u of usersList) {
-            const k = String(u.email || u.username || u.id).trim().toLowerCase();
+            const k =
+              normalizeUsernameKey(u.username || u.name || u.email) ||
+              String(u.email || u.username || u.id).trim().toLowerCase();
             if (k) map.set(k, u);
           }
           finalUsers = Array.from(map.values());
@@ -1278,13 +1313,18 @@ async function provisionSecondaryAuthAccount(
   const secondaryAuth = getSecondaryAuth();
   let uid: string | null = null;
   let actualEmail = primaryEmail;
+  let wasNewlyCreated = false;
 
   const mapAuthError = (err: any): string => {
     const code = String(err?.code || "");
+    const msg = String(err?.message || "");
     if (code === "auth/operation-not-allowed") {
       return "Email/Password sign-in is disabled in Firebase Console. Enable it under Authentication → Sign-in method.";
     }
-    if (code === "auth/weak-password") {
+    if (
+      code === "auth/weak-password" ||
+      code === "auth/password-does-not-meet-requirements"
+    ) {
       return "Password does not meet security requirements. Please use at least 6 characters.";
     }
     if (code === "auth/network-request-failed") {
@@ -1296,7 +1336,13 @@ async function provisionSecondaryAuthAccount(
     if (code === "auth/invalid-email") {
       return "Username contains unsupported characters. Use letters, numbers, hyphens, or underscores.";
     }
-    return err?.message || "Failed to provision Firebase login credentials.";
+    if (
+      code === "permission-denied" ||
+      msg.toLowerCase().includes("missing or insufficient permissions")
+    ) {
+      return "Permission denied while saving staff profile. Please sign out and sign in online as an Admin or Super Admin.";
+    }
+    return msg || "Failed to provision Firebase login credentials.";
   };
 
   try {
@@ -1308,6 +1354,7 @@ async function provisionSecondaryAuthAccount(
       );
       uid = cred.user.uid;
       actualEmail = primaryEmail;
+      wasNewlyCreated = true;
     } catch (err: any) {
       if (err?.code === "auth/email-already-in-use") {
         // First check if the existing Auth account already matches this exact password
@@ -1319,6 +1366,7 @@ async function provisionSecondaryAuthAccount(
           );
           uid = cred.user.uid;
           actualEmail = primaryEmail;
+          wasNewlyCreated = false;
         } catch (signInErr: any) {
           if (options?.allowAliasFallback === false) {
             return {
@@ -1338,6 +1386,7 @@ async function provisionSecondaryAuthAccount(
           );
           uid = cred.user.uid;
           actualEmail = aliasEmail;
+          wasNewlyCreated = true;
         }
       } else {
         return {
@@ -1359,14 +1408,7 @@ async function provisionSecondaryAuthAccount(
     }
 
     const userRef = doc(db, "users", uid);
-    const existingUserSnap = await getDoc(userRef).catch(() => null);
-    if (existingUserSnap && existingUserSnap.exists()) {
-      await updateDoc(userRef, {
-        displayName: displayName.slice(0, 120),
-        role,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
+    if (wasNewlyCreated) {
       await setDoc(userRef, {
         uid,
         email: actualEmail,
@@ -1375,11 +1417,41 @@ async function provisionSecondaryAuthAccount(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+    } else {
+      let existingUserSnap = null;
+      try {
+        existingUserSnap = await getDocFromServer(userRef);
+      } catch {
+        existingUserSnap = await getDoc(userRef).catch(() => null);
+      }
+      if (existingUserSnap && existingUserSnap.exists()) {
+        await updateDoc(userRef, {
+          displayName: displayName.slice(0, 120),
+          role,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid,
+          email: actualEmail,
+          displayName: displayName.slice(0, 120),
+          role,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
     if (role === "SUPER_ADMIN" || role === "ADMIN") {
       const adminRef = doc(db, "admins", uid);
-      const existingAdminSnap = await getDoc(adminRef).catch(() => null);
+      let existingAdminSnap = null;
+      if (!wasNewlyCreated) {
+        try {
+          existingAdminSnap = await getDocFromServer(adminRef);
+        } catch {
+          existingAdminSnap = await getDoc(adminRef).catch(() => null);
+        }
+      }
       if (!existingAdminSnap || !existingAdminSnap.exists()) {
         await setDoc(adminRef, {
           uid,
@@ -1403,6 +1475,43 @@ async function provisionSecondaryAuthAccount(
       error: mapAuthError(err),
     };
   }
+}
+
+async function findStaffAccountDoc(targetId: string): Promise<{
+  ref: DocumentReference<DocumentData>;
+  data: Record<string, any>;
+} | null> {
+  const directRef = doc(db, "staff_accounts", String(targetId));
+  try {
+    let directSnap;
+    try {
+      directSnap = await getDocFromServer(directRef);
+    } catch {
+      directSnap = await getDoc(directRef);
+    }
+    if (directSnap.exists()) {
+      return { ref: directRef, data: directSnap.data() };
+    }
+  } catch {
+    // fallback to collection search below
+  }
+
+  const numericTarget = Number(targetId);
+  if (Number.isFinite(numericTarget)) {
+    const allStaff = await listCollectionDocs("staff_accounts", {
+      forceFresh: true,
+    }).catch(() => [] as any[]);
+    const found = allStaff.find(
+      (u) => Number(u.id) === numericTarget || String(u._docId) === String(targetId),
+    );
+    if (found && found._docId) {
+      return {
+        ref: doc(db, "staff_accounts", String(found._docId)),
+        data: found,
+      };
+    }
+  }
+  return null;
 }
 
 export async function ensureAuthenticatedUserProfile(): Promise<{
@@ -2318,15 +2427,26 @@ export async function apiFetch(
   const pathname = parsedUrl.pathname;
   const method = (options.method || "GET").toUpperCase();
 
-  // Fail fast with a genuine network error for offline writes (except wipe-database which returns 503 explicitly)
+  // Fail fast with a genuine network error for offline writes (except wipe-database, login, and staff user management which return explicit errors)
   if (
     typeof navigator !== "undefined" &&
     navigator.onLine === false &&
     method !== "GET" &&
     pathname !== "/api/system/wipe-database" &&
-    pathname !== "/api/login"
+    pathname !== "/api/login" &&
+    !pathname.startsWith("/api/users")
   ) {
     throw new TypeError("Offline: network unavailable");
+  }
+
+  // Ensure Firebase Auth hydration finishes before checking auth.currentUser on protected routes
+  if (
+    pathname !== "/api/health" &&
+    pathname !== "/api/license" &&
+    pathname !== "/api/login" &&
+    typeof (auth as any).authStateReady === "function"
+  ) {
+    await (auth as any).authStateReady().catch(() => {});
   }
 
   try {
@@ -2641,6 +2761,15 @@ export async function apiFetch(
           503,
         );
       }
+      if (!auth.currentUser) {
+        return jsonResponse(
+          {
+            error:
+              "Your session started offline. Please sign out and sign in online to create staff accounts.",
+          },
+          401,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const { email, username, password, name, role, branch } = body;
@@ -2676,9 +2805,12 @@ export async function apiFetch(
 
       const fbPassword = rawPwd.length < 6 ? rawPwd.padEnd(6, "0") : rawPwd;
       const passwordHash = bcrypt.hashSync(fbPassword, 8);
-      const displayName = String(name || username || cleanUser).trim().toUpperCase();
+      const displayName = String(name || username || cleanUser)
+        .trim()
+        .toUpperCase()
+        .slice(0, 80);
       const targetRole = role || "CASHIER";
-      const targetBranch = branch || "MAIN";
+      const targetBranch = String(branch || "MAIN").slice(0, 40);
 
       // Provision Firebase Auth + Firestore users/{uid} + staff_login_directory BEFORE saving staff_accounts
       const prov = await provisionSecondaryAuthAccount(
@@ -2695,12 +2827,27 @@ export async function apiFetch(
         );
       }
 
-      const id = await nextId("staff_accounts");
+      const maxExistingId = existingStaff.reduce(
+        (max, u) => Math.max(max, Number(u.id) || 0),
+        0,
+      );
+      let id: number;
+      try {
+        const counterId = await nextId("staff_accounts");
+        id = Math.max(counterId, maxExistingId + 1);
+        if (id > counterId) {
+          void setCounterValue("staff_accounts", id).catch(() => {});
+        }
+      } catch {
+        id = maxExistingId + 1;
+        void setCounterValue("staff_accounts", id).catch(() => {});
+      }
+
       const docData = {
         id,
         email: prov.authEmail,
         username: displayName,
-        name: displayName,
+        name: displayName.slice(0, 120),
         role: targetRole,
         branch: targetBranch,
         passwordHash,
@@ -2746,6 +2893,15 @@ export async function apiFetch(
           503,
         );
       }
+      if (!auth.currentUser) {
+        return jsonResponse(
+          {
+            error:
+              "Your session started offline. Please sign out and sign in online to update passwords.",
+          },
+          401,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const targetId = userPwdMatch[1];
@@ -2754,12 +2910,11 @@ export async function apiFetch(
       if (!rawPwd.trim()) {
         return jsonResponse({ error: "Password is required" }, 400);
       }
-      const ref = doc(db, "staff_accounts", targetId);
-      const snap = await safeGetDoc(ref);
-      if (!snap.exists()) {
+      const foundDoc = await findStaffAccountDoc(targetId);
+      if (!foundDoc) {
         return jsonResponse({ error: "User not found" }, 404);
       }
-      const existing = snap.data();
+      const { ref, data: existing } = foundDoc;
       if (op.role !== "SUPER_ADMIN" && existing.role === "SUPER_ADMIN") {
         return jsonResponse({ error: "Forbidden" }, 403);
       }
@@ -2815,15 +2970,23 @@ export async function apiFetch(
           503,
         );
       }
+      if (!auth.currentUser) {
+        return jsonResponse(
+          {
+            error:
+              "Your session started offline. Please sign out and sign in online to update staff accounts.",
+          },
+          401,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const targetId = userIdMatch[1];
-      const ref = doc(db, "staff_accounts", targetId);
-      const snap = await safeGetDoc(ref);
-      if (!snap.exists()) {
+      const foundDoc = await findStaffAccountDoc(targetId);
+      if (!foundDoc) {
         return jsonResponse({ error: "User not found" }, 404);
       }
-      const existing = snap.data();
+      const { ref, data: existing } = foundDoc;
       const { email, username, password, name, role, branch } = body;
       if (
         op.role !== "SUPER_ADMIN" &&
@@ -2832,9 +2995,9 @@ export async function apiFetch(
         return jsonResponse({ error: "Forbidden" }, 403);
       }
       const updates: any = {
-        name: name || existing.name,
+        name: String(name || existing.name || "").slice(0, 120),
         role: role || existing.role,
-        branch: branch || existing.branch || "MAIN",
+        branch: String(branch || existing.branch || "MAIN").slice(0, 40),
       };
       const oldKey = normalizeUsernameKey(
         existing.username || existing.name || existing.email,
@@ -2854,7 +3017,10 @@ export async function apiFetch(
         }
         newKey = cleanUser;
         updates.email = `${cleanUser}@${existingDomain}`;
-        updates.username = String(username || name || cleanUser).trim().toUpperCase();
+        updates.username = String(username || name || cleanUser)
+          .trim()
+          .toUpperCase()
+          .slice(0, 80);
       }
       let fbPasswordUsed: string | null = null;
       if (password) {
@@ -2892,6 +3058,21 @@ export async function apiFetch(
     }
 
     if (userIdMatch && method === "DELETE") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Deleting staff accounts requires an active internet connection." },
+          503,
+        );
+      }
+      if (!auth.currentUser) {
+        return jsonResponse(
+          {
+            error:
+              "Your session started offline. Please sign out and sign in online to delete staff accounts.",
+          },
+          401,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const targetId = parseInt(userIdMatch[1], 10);
@@ -2901,12 +3082,11 @@ export async function apiFetch(
           400,
         );
       }
-      const ref = doc(db, "staff_accounts", String(targetId));
-      const snap = await safeGetDoc(ref);
-      if (!snap.exists()) {
+      const foundDoc = await findStaffAccountDoc(String(targetId));
+      if (!foundDoc) {
         return jsonResponse({ error: "User not found" }, 404);
       }
-      const target = snap.data();
+      const { ref, data: target } = foundDoc;
       if (
         String(target.username || target.name || "").toUpperCase() === "METHEMBE" ||
         (op.role !== "SUPER_ADMIN" && target.role === "SUPER_ADMIN")
@@ -2917,6 +3097,12 @@ export async function apiFetch(
       await deleteStaffLoginDirectory(
         target.username || target.name || target.email || "",
       );
+      removeSyncedUserForOfflineLogin({
+        id: Number(target.id),
+        email: target.email,
+        username: target.username,
+        name: target.name,
+      });
       await writeActivityLog(
         op.id,
         op.name,
@@ -5139,9 +5325,21 @@ export async function apiFetch(
       return jsonResponse(err.payload, err.status);
     }
     console.error("Firestore API error:", err);
-    return jsonResponse(
-      { error: err?.message || "Database operation failed" },
-      500,
-    );
+    let cleanMsg = err?.message || "Database operation failed";
+    if (typeof cleanMsg === "string" && cleanMsg.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(cleanMsg);
+        if (parsed?.error) {
+          cleanMsg = String(parsed.error);
+        }
+      } catch {
+        // keep original
+      }
+    }
+    if (cleanMsg.toLowerCase().includes("missing or insufficient permissions")) {
+      cleanMsg =
+        "Permission denied by database rules. Please sign out and sign back in online as an Admin or Super Admin.";
+    }
+    return jsonResponse({ error: cleanMsg }, 500);
   }
 }

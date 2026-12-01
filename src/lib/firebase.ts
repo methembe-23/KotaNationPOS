@@ -1,5 +1,10 @@
 import { getApps, initializeApp } from "firebase/app";
-import { getAuth } from "firebase/auth";
+import {
+  getAuth,
+  initializeAuth,
+  inMemoryPersistence,
+  type Auth,
+} from "firebase/auth";
 import {
   doc,
   getDocFromServer,
@@ -64,11 +69,21 @@ function createDb(): Firestore {
 export const db = createDb();
 export const auth = getAuth(app);
 
-export function getSecondaryAuth() {
+let cachedSecondaryAuth: Auth | null = null;
+
+export function getSecondaryAuth(): Auth {
+  if (cachedSecondaryAuth) return cachedSecondaryAuth;
   const name = "SecondaryStaffProvisioner";
   const existing = getApps().find((a) => a.name === name);
   const secondaryApp = existing || initializeApp(firebaseConfig, name);
-  return getAuth(secondaryApp);
+  try {
+    cachedSecondaryAuth = initializeAuth(secondaryApp, {
+      persistence: inMemoryPersistence,
+    });
+  } catch {
+    cachedSecondaryAuth = getAuth(secondaryApp);
+  }
+  return cachedSecondaryAuth;
 }
 
 export enum OperationType {

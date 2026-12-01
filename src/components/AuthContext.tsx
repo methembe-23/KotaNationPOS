@@ -370,11 +370,21 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       const activeToken = token || safeStorage.getItem("token");
       const method = (options.method || "GET").toUpperCase();
       const isOfflineSession = Boolean(activeToken && activeToken.startsWith("offline-token"));
+      const isOnlineOnlyAdminRoute =
+        url === "/api/system/wipe-database" || url.startsWith("/api/users");
+
+      if (
+        !auth.currentUser &&
+        (typeof navigator === "undefined" || navigator.onLine) &&
+        typeof (auth as any).authStateReady === "function"
+      ) {
+        await (auth as any).authStateReady().catch(() => {});
+      }
 
       // Prevent offline mutations from returning 401 and accidentally kicking the cashier out
       if (
         method !== "GET" &&
-        url !== "/api/system/wipe-database" &&
+        !isOnlineOnlyAdminRoute &&
         ((typeof navigator !== "undefined" && !navigator.onLine) ||
           (isOfflineSession && !auth.currentUser))
       ) {
@@ -414,6 +424,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       if (res.status === 401) {
         // Never log out a user who is operating offline with an offline session token
         if (isOfflineSession || (typeof navigator !== "undefined" && !navigator.onLine)) {
+          if (isOnlineOnlyAdminRoute) {
+            return res;
+          }
           throw new TypeError("Offline session: deferring cloud call until online");
         }
         logoutState();

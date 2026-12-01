@@ -12,7 +12,10 @@ import {
 } from "lucide-react";
 import { useAuth } from "./AuthContext";
 import { getCacheItem, setCacheItem } from "../lib/offlineSync";
-import { syncAllStaffForOfflineLogin } from "../lib/firestoreApi";
+import {
+  subscribeToStoreCollection,
+  syncAllStaffForOfflineLogin,
+} from "../lib/firestoreApi";
 
 interface StaffUser {
   id: number;
@@ -78,6 +81,8 @@ export default function UserManagement({
 
   const [resetUser, setResetUser] = useState<StaffUser | null>(null);
   const [newPassword, setNewPassword] = useState("");
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
   const [pendingDeleteUser, setPendingDeleteUser] = useState<StaffUser | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
 
@@ -85,7 +90,7 @@ export default function UserManagement({
 
   const showToast = (text: string, type: "success" | "error" = "success") => {
     setToastMsg({ text, type });
-    setTimeout(() => setToastMsg(null), 3000);
+    setTimeout(() => setToastMsg(null), type === "error" ? 5500 : 3000);
   };
 
   useEffect(() => {
@@ -97,6 +102,28 @@ export default function UserManagement({
       })
       .catch(() => {});
     fetchUsers();
+
+    const unsub = subscribeToStoreCollection<any>("staff_accounts", (rows) => {
+      if (!Array.isArray(rows)) return;
+      const mapped: StaffUser[] = [...rows]
+        .sort((a, b) => Number(a.id) - Number(b.id))
+        .map((u) => ({
+          id: Number(u.id),
+          username: String(
+            u.username || u.name || String(u.email || "").split("@")[0] || "",
+          ).toUpperCase(),
+          role: String(u.role || "CASHIER"),
+          createdAt:
+            typeof u.createdAt?.toDate === "function"
+              ? u.createdAt.toDate().toISOString()
+              : typeof u.createdAt === "string"
+                ? u.createdAt
+                : "",
+        }));
+      setUsers(mapped);
+      setCacheItem("staff_users", mapped).catch(() => {});
+    });
+    return () => unsub();
   }, []);
 
   const fetchUsers = async () => {
@@ -119,8 +146,9 @@ export default function UserManagement({
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!username.trim() || !password.trim()) return;
+    if (isCreatingUser || !username.trim() || !password.trim()) return;
 
+    setIsCreatingUser(true);
     try {
       const res = await fetchWithAuth("/api/users", {
         method: "POST",
@@ -133,12 +161,12 @@ export default function UserManagement({
       });
 
       if (res.ok) {
-        showToast(`Created account ${username.toUpperCase()}`);
+        showToast(`Created account ${username.trim().toUpperCase()}`);
         setUsername("");
         setPassword("");
         setRole("CASHIER");
         fetchUsers();
-        syncAllStaffForOfflineLogin()
+        syncAllStaffForOfflineLogin({ replaceExisting: true })
           .then((list) => {
             if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
           })
@@ -147,8 +175,10 @@ export default function UserManagement({
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to create user", "error");
       }
-    } catch {
-      showToast("Error creating user", "error");
+    } catch (err: any) {
+      showToast(err?.message || "Error creating user", "error");
+    } finally {
+      setIsCreatingUser(false);
     }
   };
 
@@ -162,17 +192,20 @@ export default function UserManagement({
         showToast(`Removed user ${u.username}`);
         setPendingDeleteUser(null);
         fetchUsers();
-        syncAllStaffForOfflineLogin()
+        syncAllStaffForOfflineLogin({ replaceExisting: true })
           .then((list) => {
-            if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
+            setCacheItem("synced_users", list).catch(() => {});
           })
           .catch(() => {});
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to delete user", "error");
       }
-    } catch {
-      showToast("Error deleting user — check your network connection", "error");
+    } catch (err: any) {
+      showToast(
+        err?.message || "Error deleting user — check your network connection",
+        "error",
+      );
     } finally {
       setIsDeletingUser(false);
     }
@@ -180,8 +213,9 @@ export default function UserManagement({
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetUser || !newPassword.trim()) return;
+    if (isResettingPassword || !resetUser || !newPassword.trim()) return;
 
+    setIsResettingPassword(true);
     try {
       const res = await fetchWithAuth(`/api/users/${resetUser.id}/password`, {
         method: "PUT",
@@ -193,7 +227,7 @@ export default function UserManagement({
         showToast(`Updated password for ${resetUser.username}`);
         setResetUser(null);
         setNewPassword("");
-        syncAllStaffForOfflineLogin()
+        syncAllStaffForOfflineLogin({ replaceExisting: true })
           .then((list) => {
             if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
           })
@@ -202,8 +236,10 @@ export default function UserManagement({
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to update password", "error");
       }
-    } catch {
-      showToast("Error updating password", "error");
+    } catch (err: any) {
+      showToast(err?.message || "Error updating password", "error");
+    } finally {
+      setIsResettingPassword(false);
     }
   };
 
@@ -248,7 +284,11 @@ export default function UserManagement({
               : "bg-emerald-950/95 text-emerald-200 border-emerald-700"
           }`}
         >
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {toastMsg.type === "error" ? (
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          )}
           <span>{toastMsg.text}</span>
         </div>
       )}
@@ -333,10 +373,11 @@ export default function UserManagement({
 
             <button
               type="submit"
-              className="w-full py-2 rounded-lg bg-gradient-to-r from-[#DC2626] to-[#EA580C] hover:from-[#B91C1C] hover:to-[#C2410C] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+              disabled={isCreatingUser}
+              className="w-full py-2 rounded-lg bg-gradient-to-r from-[#DC2626] to-[#EA580C] hover:from-[#B91C1C] hover:to-[#C2410C] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              <span>Create Account</span>
+              <span>{isCreatingUser ? "Creating..." : "Create Account"}</span>
             </button>
           </form>
         </div>
@@ -549,9 +590,10 @@ export default function UserManagement({
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2 rounded-lg bg-gradient-to-r from-[#DC2626] to-[#EA580C] text-white text-xs font-extrabold cursor-pointer"
+                disabled={isResettingPassword}
+                className="flex-1 py-2 rounded-lg bg-gradient-to-r from-[#DC2626] to-[#EA580C] text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
-                Update
+                {isResettingPassword ? "Updating..." : "Update"}
               </button>
             </div>
           </form>
