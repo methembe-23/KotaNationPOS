@@ -327,7 +327,7 @@ function AppContent() {
     }
     const metaThemeColor = document.getElementById("theme-color-meta");
     if (metaThemeColor) {
-      metaThemeColor.setAttribute("content", isDarkMode ? "#0B0B0C" : "#F8F9FA");
+      metaThemeColor.setAttribute("content", "#000000");
     }
   }, [isDarkMode]);
 
