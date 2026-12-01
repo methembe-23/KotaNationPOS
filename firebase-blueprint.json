@@ -1,0 +1,350 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Google-authenticated operator or terminal user profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["SUPER_ADMIN", "ADMIN", "CASHIER", "SHOPKEEPER", "KITCHEN", "PENDING"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted admin role marker keyed by Firebase Auth UID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "StaffAccount": {
+      "title": "StaffAccount",
+      "description": "POS staff shift account with RBAC role and bcrypt password hash",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "email": { "type": "string", "maxLength": 200 },
+        "username": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["SUPER_ADMIN", "ADMIN", "CASHIER", "SHOPKEEPER", "KITCHEN"]
+        },
+        "branch": { "type": "string", "maxLength": 40 },
+        "passwordHash": { "type": "string", "maxLength": 200 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "username", "name", "role", "branch", "passwordHash", "ownerEmail", "createdAt"]
+    },
+    "AppSetting": {
+      "title": "AppSetting",
+      "description": "Store configuration key-value setting",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 120 },
+        "value": { "type": "string", "maxLength": 20000 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key", "value", "ownerEmail", "updatedAt"]
+    },
+    "TillShift": {
+      "title": "TillShift",
+      "description": "Daily POS cash drawer float and closing count",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "openingFloat": { "type": "number" },
+        "openingFloatSetBy": { "type": "string", "maxLength": 120 },
+        "openingFloatSetAt": { "type": "string", "maxLength": 40 },
+        "closingCount": { "type": "number" },
+        "closingCountedBy": { "type": "string", "maxLength": 120 },
+        "closingCountedAt": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["date", "openingFloat", "ownerEmail", "updatedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Menu meal, retail drink/snack, or kitchen raw stock item",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "name": { "type": "string", "maxLength": 200 },
+        "sku": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 40 },
+        "subCategory": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "maxLength": 40 },
+        "currentStock": { "type": "string", "maxLength": 40 },
+        "lowStockThreshold": { "type": "string", "maxLength": 40 },
+        "price": { "type": "string", "maxLength": 40 },
+        "cogs": { "type": "string", "maxLength": 40 },
+        "supplier": { "type": "string", "maxLength": 150 },
+        "description": { "type": "string", "maxLength": 500 },
+        "branch": { "type": "string", "maxLength": 40 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "lastUpdated": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "unit", "currentStock", "lowStockThreshold", "price", "cogs", "branch", "ownerEmail", "lastUpdated"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Inventory stock movement audit entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "itemId": { "type": "integer" },
+        "type": { "type": "string", "maxLength": 30 },
+        "quantity": { "type": "string", "maxLength": 40 },
+        "date": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "itemId", "type", "quantity", "date", "ownerEmail", "createdAt"]
+    },
+    "PosTransaction": {
+      "title": "PosTransaction",
+      "description": "POS checkout sale and KDS kitchen ticket",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "ticketNumber": { "type": "string", "maxLength": 40 },
+        "orderType": { "type": "string", "maxLength": 30 },
+        "kitchenStatus": { "type": "string", "enum": ["PENDING", "IN_PREPARATION", "READY", "COMPLETED"] },
+        "cookingNotes": { "type": "string", "maxLength": 500 },
+        "subtotalAmount": { "type": "string", "maxLength": 40 },
+        "taxAmount": { "type": "string", "maxLength": 40 },
+        "totalAmount": { "type": "string", "maxLength": 40 },
+        "currency": { "type": "string", "maxLength": 10 },
+        "exchangeRate": { "type": "string", "maxLength": 40 },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "amountPaid": { "type": "string", "maxLength": 40 },
+        "changeAmount": { "type": "string", "maxLength": 40 },
+        "cashierId": { "type": "integer" },
+        "cashierName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["COMPLETED", "VOIDED"] },
+        "voidedBy": { "type": "string", "maxLength": 120 },
+        "voidedAt": { "type": "string", "maxLength": 40 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ticketNumber", "orderType", "kitchenStatus", "subtotalAmount", "taxAmount", "totalAmount", "currency", "exchangeRate", "paymentMethod", "amountPaid", "changeAmount", "cashierId", "date", "status", "ownerEmail", "createdAt"]
+    },
+    "PosTransactionItem": {
+      "title": "PosTransactionItem",
+      "description": "Line item belonging to a POS transaction",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "transactionId": { "type": "integer" },
+        "itemId": { "type": "integer" },
+        "itemName": { "type": "string", "maxLength": 200 },
+        "itemCategory": { "type": "string", "maxLength": 40 },
+        "addons": { "type": "string", "maxLength": 300 },
+        "cookingNotes": { "type": "string", "maxLength": 300 },
+        "quantity": { "type": "string", "maxLength": 40 },
+        "unitPrice": { "type": "string", "maxLength": 40 },
+        "cogsAtSale": { "type": "string", "maxLength": 40 },
+        "ownerEmail": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id", "transactionId", "itemId", "itemName", "itemCategory", "quantity", "unitPrice", "cogsAtSale", "ownerEmail"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Business expenditure / purchase outflow record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "amount": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 500 },
+        "supplier": { "type": "string", "maxLength": 150 },
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "quantityPurchased": { "type": "string", "maxLength": 40 },
+        "unitCost": { "type": "string", "maxLength": 40 },
+        "date": { "type": "string", "format": "date-time" },
+        "branch": { "type": "string", "maxLength": 40 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "amount", "category", "date", "branch", "ownerEmail", "createdAt"]
+    },
+    "BalanceSheetEntry": {
+      "title": "BalanceSheetEntry",
+      "description": "Balance sheet asset, liability, or equity record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "type": { "type": "string", "enum": ["ASSET", "LIABILITY", "EQUITY"] },
+        "name": { "type": "string", "maxLength": 200 },
+        "amount": { "type": "string", "maxLength": 40 },
+        "date": { "type": "string", "format": "date-time" },
+        "branch": { "type": "string", "maxLength": 40 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "name", "amount", "date", "branch", "ownerEmail", "createdAt"]
+    },
+    "CustomerFeedback": {
+      "title": "CustomerFeedback",
+      "description": "Guest meal & service rating",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "transactionId": { "type": "integer" },
+        "ticketNumber": { "type": "string", "maxLength": 40 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "overallRating": { "type": "integer" },
+        "foodQualityRating": { "type": "integer" },
+        "serviceSpeedRating": { "type": "integer" },
+        "comment": { "type": "string", "maxLength": 1000 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ticketNumber", "overallRating", "foodQualityRating", "serviceSpeedRating", "ownerEmail", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Staff & admin action audit log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "userId": { "type": "integer" },
+        "userName": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 500 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "userName", "action", "ownerEmail", "createdAt"]
+    },
+    "DeviceSyncStatus": {
+      "title": "DeviceSyncStatus",
+      "description": "POS terminal offline sync telemetry",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "maxLength": 120 },
+        "branch": { "type": "string", "maxLength": 40 },
+        "lastSyncDate": { "type": "string", "format": "date-time" },
+        "pendingSyncs": { "type": "integer" },
+        "ownerEmail": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["deviceId", "branch", "lastSyncDate", "pendingSyncs", "ownerEmail"]
+    },
+    "CloudBackup": {
+      "title": "CloudBackup",
+      "description": "Automated or manual full-database JSON snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "backupDate": { "type": "string", "maxLength": 20 },
+        "triggerType": { "type": "string", "enum": ["SCHEDULED_MIDNIGHT", "MANUAL", "PRE_WIPE"] },
+        "status": { "type": "string", "maxLength": 30 },
+        "storageTarget": { "type": "string", "maxLength": 60 },
+        "checksum": { "type": "string", "maxLength": 128 },
+        "sizeBytes": { "type": "integer" },
+        "recordCounts": { "type": "object" },
+        "snapshotData": { "type": "string", "maxLength": 900000 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "backupDate", "triggerType", "status", "storageTarget", "checksum", "sizeBytes", "recordCounts", "snapshotData", "createdBy", "ownerEmail", "createdAt"]
+    },
+    "Counter": {
+      "title": "Counter",
+      "description": "Monotonic numeric ID counter",
+      "type": "object",
+      "properties": {
+        "value": { "type": "integer" },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["value", "ownerEmail", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Google-authenticated operator profiles"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Admin role assignment markers"
+    },
+    "/staff_accounts/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffAccount" },
+      "description": "POS staff shift accounts"
+    },
+    "/app_settings/{settingKey}": {
+      "schema": { "$ref": "#/entities/AppSetting" },
+      "description": "Store settings and RBAC permissions"
+    },
+    "/till_shifts/{shiftDate}": {
+      "schema": { "$ref": "#/entities/TillShift" },
+      "description": "Daily till opening float and closing cash reconciliation"
+    },
+    "/inventory_items/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Meals, retail drinks/snacks, and raw stock items"
+    },
+    "/stock_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Stock usage, restock, wastage, and sale audit ledger"
+    },
+    "/pos_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/PosTransaction" },
+      "description": "POS transactions and kitchen display tickets"
+    },
+    "/pos_transaction_items/{itemId}": {
+      "schema": { "$ref": "#/entities/PosTransactionItem" },
+      "description": "Line items for each POS transaction"
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Operational expenses and inventory purchases"
+    },
+    "/balance_sheet_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/BalanceSheetEntry" },
+      "description": "Balance sheet assets, liabilities, and equity"
+    },
+    "/customer_feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/CustomerFeedback" },
+      "description": "Customer ratings and feedback comments"
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "POS and admin activity audit logs"
+    },
+    "/device_sync_status/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceSyncStatus" },
+      "description": "Terminal device sync heartbeats"
+    },
+    "/cloud_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackup" },
+      "description": "Cloud database backup snapshots"
+    },
+    "/counters/{counterName}": {
+      "schema": { "$ref": "#/entities/Counter" },
+      "description": "Monotonic sequential ID counters"
+    }
+  }
+}

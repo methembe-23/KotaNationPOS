@@ -1,0 +1,10 @@
+{
+  "name": "Remix Kota Nation",
+  "description": "POS System and Kitchen Management",
+  "requestFramePermissions": [
+    "bluetooth"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

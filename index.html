@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="description" content="Kota Nation — Point of Sale & Kitchen Management System" />
+    <meta property="og:title" content="Kota Nation" />
+    <meta property="og:description" content="Kota Nation — Point of Sale & Kitchen Management System" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Kota Nation" />
+    <link rel="icon" type="image/png" href="/KOTA.png" />
+    <link rel="apple-touch-icon" href="/KOTA.png" />
+    <link rel="preload" as="image" href="/KOTA.png" />
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="theme-color" content="#0B0B0C" id="theme-color-meta" />
+    <title>Kota Nation</title>
+    <script>
+      (function() {
+        if (typeof window !== 'undefined') {
+          if (typeof window.globalThis === 'undefined') {
+            window.globalThis = window;
+          }
+          if (!window.ResizeObserver) {
+            var ResizeObserverMock = function() {};
+            ResizeObserverMock.prototype.observe = function() {};
+            ResizeObserverMock.prototype.unobserve = function() {};
+            ResizeObserverMock.prototype.disconnect = function() {};
+            window.ResizeObserver = ResizeObserverMock;
+          }
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-[#F8F9FA] text-[#0B0B0C] antialiased selection:bg-red-600 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
