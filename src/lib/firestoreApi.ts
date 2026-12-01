@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   runTransaction,
@@ -489,6 +490,402 @@ export async function warmPosCheckoutCaches(): Promise<void> {
   } catch {
     // Warmup is best-effort
   }
+}
+
+type CollectionSubscriber = (rows: any[]) => void;
+
+interface ActiveCollectionListener {
+  unsub: () => void;
+  subscribers: Set<CollectionSubscriber>;
+  lastRows: any[] | null;
+}
+
+const activeRealtimeListeners = new Map<string, ActiveCollectionListener>();
+
+export function clearRealtimeListeners(): void {
+  for (const entry of activeRealtimeListeners.values()) {
+    try {
+      entry.unsub();
+    } catch {
+      // ignore
+    }
+  }
+  activeRealtimeListeners.clear();
+  invalidateCollectionCache();
+}
+
+export function subscribeToStoreCollection<T = any>(
+  colName: string,
+  onData: (rows: T[]) => void,
+): () => void {
+  if (!auth.currentUser) {
+    return () => {};
+  }
+  const ownerEmail = getOwnerEmail();
+  const uid = auth.currentUser.uid;
+  const cacheKey = `${uid}::${ownerEmail}::${colName}`;
+  const ttl = COLLECTION_TTL_MS[colName] ?? 25_000;
+
+  let entry = activeRealtimeListeners.get(cacheKey);
+  if (!entry) {
+    const subscribers = new Set<CollectionSubscriber>();
+    const q = query(
+      collection(db, colName),
+      where("ownerEmail", "==", ownerEmail),
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+        const now = Date.now();
+        collectionListCache.set(cacheKey, {
+          data: rows,
+          expiresAt: now + ttl,
+          staleUntil: now + COLLECTION_STALE_MS,
+        });
+        if (colName === "pos_transactions") {
+          let maxId = 0;
+          for (const r of rows as any[]) {
+            const n = Number(r.id || 0);
+            if (Number.isFinite(n) && n > maxId) maxId = n;
+          }
+          if (maxId > 0) {
+            if (!posTxCounterCache || posTxCounterCache.uid !== uid) {
+              posTxCounterCache = { uid, value: maxId };
+            } else if (maxId > posTxCounterCache.value) {
+              posTxCounterCache.value = maxId;
+            }
+          }
+        }
+        const current = activeRealtimeListeners.get(cacheKey);
+        if (current) {
+          current.lastRows = rows;
+          current.subscribers.forEach((cb) => {
+            try {
+              cb([...rows]);
+            } catch (cbErr) {
+              console.error(`Realtime subscriber error (${colName}):`, cbErr);
+            }
+          });
+        }
+      },
+      (error) => {
+        console.error(`Firestore sync error (${colName}):`, error);
+      },
+    );
+    entry = { unsub, subscribers, lastRows: null };
+    activeRealtimeListeners.set(cacheKey, entry);
+  }
+
+  const listener: CollectionSubscriber = (rows) => onData(rows as T[]);
+  entry.subscribers.add(listener);
+
+  if (entry.lastRows) {
+    onData([...entry.lastRows] as T[]);
+  } else {
+    const cached = collectionListCache.get(cacheKey);
+    if (cached && Array.isArray(cached.data)) {
+      onData([...cached.data] as T[]);
+    }
+  }
+
+  return () => {
+    const current = activeRealtimeListeners.get(cacheKey);
+    if (!current) return;
+    current.subscribers.delete(listener);
+    if (current.subscribers.size === 0) {
+      try {
+        current.unsub();
+      } catch {
+        // ignore
+      }
+      activeRealtimeListeners.delete(cacheKey);
+    }
+  };
+}
+
+export function formatInventoryDocs(items: any[]) {
+  return [...items]
+    .sort((a, b) => Number(a.id) - Number(b.id))
+    .map((item) => ({
+      ...item,
+      lastUpdated: toIso(item.lastUpdated),
+      sellingPrice: parseFloat(item.price || "0"),
+      costPrice: parseFloat(item.cogs || "0"),
+      currentStock: parseFloat(item.currentStock || "0"),
+      minStockLevel: parseFloat(item.lowStockThreshold || "0"),
+    }));
+}
+
+export function subscribeInventoryItems(onItems: (items: any[]) => void): () => void {
+  return subscribeToStoreCollection("inventory_items", (rows) => {
+    onItems(formatInventoryDocs(rows));
+  });
+}
+
+export function subscribeRecentPosSales(onSales: (sales: any[]) => void): () => void {
+  let latestTxs: any[] | null = null;
+  let latestItems: any[] | null = null;
+  let latestInv: any[] = [];
+
+  const emit = () => {
+    if (!latestTxs || !latestItems) return;
+    const invById = new Map(latestInv.map((i) => [i.id, i]));
+    const filtered = latestTxs
+      .filter((t) => t.status !== "VOIDED")
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .slice(0, 100);
+
+    const itemsByTxId = new Map<number, any[]>();
+    for (const i of latestItems) {
+      const inv = invById.get(i.itemId);
+      const list = itemsByTxId.get(i.transactionId) || [];
+      const qty = parseFloat(i.quantity || "1");
+      const price = parseFloat(i.unitPrice || "0");
+      list.push({
+        ...i,
+        name: i.itemName || inv?.name || "Item",
+        itemName: i.itemName || inv?.name || "Item",
+        category: i.itemCategory || inv?.category || "MEAL",
+        itemCategory: i.itemCategory || inv?.category || "MEAL",
+        quantity: qty,
+        unitPrice: price,
+        totalCost: qty * price,
+      });
+      itemsByTxId.set(i.transactionId, list);
+    }
+
+    onSales(
+      filtered.map((tx) => ({
+        ...tx,
+        timestamp: tx.date,
+        totalAmount: parseFloat(tx.totalAmount || "0"),
+        subtotalAmount: parseFloat(tx.subtotalAmount || tx.totalAmount || "0"),
+        taxAmount: parseFloat(tx.taxAmount || "0"),
+        amountPaid: parseFloat(tx.amountPaid || tx.totalAmount || "0"),
+        changeAmount: parseFloat(tx.changeAmount || "0"),
+        ticketNumber: tx.ticketNumber || `#ORD-${1000 + tx.id}`,
+        items: itemsByTxId.get(tx.id) || [],
+      })),
+    );
+  };
+
+  const u1 = subscribeToStoreCollection("pos_transactions", (rows) => {
+    latestTxs = rows;
+    emit();
+  });
+  const u2 = subscribeToStoreCollection("pos_transaction_items", (rows) => {
+    latestItems = rows;
+    emit();
+  });
+  const u3 = subscribeToStoreCollection("inventory_items", (rows) => {
+    latestInv = rows;
+    emit();
+  });
+
+  return () => {
+    u1();
+    u2();
+    u3();
+  };
+}
+
+export function subscribeKitchenTickets(
+  options: { includeCompleted: boolean; date: string },
+  onTickets: (tickets: any[]) => void,
+): () => void {
+  let latestTxs: any[] | null = null;
+  let latestItems: any[] | null = null;
+  let latestInv: any[] = [];
+
+  const emit = () => {
+    if (!latestTxs || !latestItems) return;
+    const invById = new Map(latestInv.map((i) => [i.id, i]));
+    const allTxs = latestTxs
+      .filter((t) => t.status !== "VOIDED")
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .slice(0, 250);
+
+    const eligibleTxs = allTxs.filter((tx) => {
+      if (tx.kitchenStatus !== "COMPLETED") return true;
+      if (!options.includeCompleted) return false;
+      const txDateObj = tx.date ? new Date(tx.date) : new Date();
+      const txIsoDay = txDateObj.toISOString().split("T")[0];
+      const reqDateObj = new Date(`${options.date}T12:00:00Z`);
+      const diffHours =
+        Math.abs(txDateObj.getTime() - reqDateObj.getTime()) / (1000 * 60 * 60);
+      return txIsoDay === options.date || diffHours <= 36;
+    });
+
+    const txIdSet = new Set(eligibleTxs.map((t) => t.id));
+    const itemsByTxId = new Map<number, any[]>();
+    for (const ri of latestItems) {
+      if (!txIdSet.has(ri.transactionId)) continue;
+      const inv = invById.get(ri.itemId);
+      const category = String(
+        ri.itemCategory || inv?.category || "MEAL",
+      ).toUpperCase();
+      if (category !== "MEAL") continue;
+      const list = itemsByTxId.get(ri.transactionId) || [];
+      list.push({
+        id: ri.id,
+        itemId: ri.itemId,
+        name: ri.itemName || inv?.name || "Meal Item",
+        category,
+        subCategory: inv?.subCategory || "",
+        addons: ri.addons || "",
+        cookingNotes: ri.cookingNotes || "",
+        quantity: parseFloat(ri.quantity || "1"),
+      });
+      itemsByTxId.set(ri.transactionId, list);
+    }
+
+    const tickets: any[] = [];
+    for (const tx of eligibleTxs) {
+      const mealItems = itemsByTxId.get(tx.id);
+      if (mealItems && mealItems.length > 0) {
+        tickets.push({
+          id: tx.id,
+          ticketNumber: tx.ticketNumber || `#ORD-${1000 + tx.id}`,
+          orderType: tx.orderType,
+          kitchenStatus: tx.kitchenStatus,
+          cookingNotes: tx.cookingNotes || "",
+          date: tx.date,
+          status: tx.status,
+          cashierName: tx.cashierName || "CASHIER",
+          items: mealItems,
+        });
+      }
+    }
+    onTickets(tickets);
+  };
+
+  const u1 = subscribeToStoreCollection("pos_transactions", (rows) => {
+    latestTxs = rows;
+    emit();
+  });
+  const u2 = subscribeToStoreCollection("pos_transaction_items", (rows) => {
+    latestItems = rows;
+    emit();
+  });
+  const u3 = subscribeToStoreCollection("inventory_items", (rows) => {
+    latestInv = rows;
+    emit();
+  });
+
+  return () => {
+    u1();
+    u2();
+    u3();
+  };
+}
+
+export function subscribeStockMovements(
+  onMovements: (movements: any[]) => void,
+): () => void {
+  let latestMovs: any[] | null = null;
+  let latestInv: any[] = [];
+
+  const emit = () => {
+    if (!latestMovs) return;
+    const invMap = new Map(latestInv.map((i) => [i.id, i]));
+    const sorted = [...latestMovs].sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+    );
+    onMovements(
+      sorted.slice(0, 200).map((m) => {
+        const item = invMap.get(m.itemId);
+        return {
+          id: m.id,
+          itemId: m.itemId,
+          itemName: item?.name || "Item",
+          category: item?.category || "RAW_STOCK",
+          unit: item?.unit || "unit",
+          itemUnit: item?.unit || "unit",
+          type: m.type,
+          movementType: m.type,
+          quantity: parseFloat(m.quantity || "0"),
+          date: m.date,
+          timestamp: m.date,
+          reason: m.reason || "",
+        };
+      }),
+    );
+  };
+
+  const u1 = subscribeToStoreCollection("stock_movements", (rows) => {
+    latestMovs = rows;
+    emit();
+  });
+  const u2 = subscribeToStoreCollection("inventory_items", (rows) => {
+    latestInv = rows;
+    emit();
+  });
+
+  return () => {
+    u1();
+    u2();
+  };
+}
+
+export async function syncAllStaffForOfflineLogin(): Promise<any[]> {
+  if (!auth.currentUser) return [];
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return [];
+
+  let staffDocs: any[] = [];
+  try {
+    staffDocs = await listCollectionDocs("staff_accounts", { forceFresh: true });
+  } catch {
+    try {
+      const ownQ = query(
+        collection(db, "staff_accounts"),
+        where("email", "==", auth.currentUser.email || ""),
+      );
+      const ownSnap = await getDocs(ownQ);
+      staffDocs = ownSnap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+    } catch {
+      return [];
+    }
+  }
+
+  const usersList = staffDocs.map((u) => ({
+    id: u.id,
+    email: u.email,
+    username: u.username,
+    name: u.name,
+    role: u.role,
+    branch: u.branch,
+    passwordHash: u.passwordHash,
+  }));
+
+  if (usersList.length > 0) {
+    // Merge with any previously synced entries if only partial records were returned
+    let finalUsers = usersList;
+    if (usersList.length === 1) {
+      try {
+        const existingRaw = safeStorage.getItem("synced_users");
+        const existing = existingRaw ? JSON.parse(existingRaw) : [];
+        if (Array.isArray(existing) && existing.length > 1) {
+          const map = new Map<string, any>();
+          for (const u of existing) {
+            const k = String(u.email || u.username || u.id).toLowerCase();
+            map.set(k, u);
+          }
+          for (const u of usersList) {
+            const k = String(u.email || u.username || u.id).toLowerCase();
+            map.set(k, u);
+          }
+          finalUsers = Array.from(map.values());
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    safeStorage.setItem("synced_users", JSON.stringify(finalUsers));
+    return finalUsers;
+  }
+
+  return [];
 }
 
 async function listCollectionDocs<T = any>(
@@ -1726,17 +2123,13 @@ export async function apiFetch(
       const op = requireStaffAuth();
       let scoped: any[] = [];
       let loadedAll = false;
-      if (op.role === "SUPER_ADMIN" || op.role === "ADMIN") {
-        try {
-          const allStaff = await listCollectionDocs("staff_accounts");
-          scoped =
-            op.role === "ADMIN"
-              ? allStaff.filter((u: any) => u.role !== "SUPER_ADMIN")
-              : allStaff;
-          loadedAll = true;
-        } catch {
-          loadedAll = false;
-        }
+      try {
+        // Fetch the complete store staff_accounts collection so any staff member
+        // signing in online on a new device seeds offline login for the entire team.
+        scoped = await listCollectionDocs("staff_accounts");
+        loadedAll = true;
+      } catch {
+        loadedAll = false;
       }
       if (!loadedAll) {
         try {

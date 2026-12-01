@@ -391,7 +391,7 @@ service cloud.firestore {
       allow get: if isValidId(staffId) && isSignedIn() && (resource == null || ((isAdmin() || existing().email == request.auth.token.email) && isOwnerResource()));
       allow list: if isBootstrappedAdmin() ||
         (isSignedIn() && existing().email == request.auth.token.email) ||
-        (isAdmin() && existing().ownerEmail == 'kotanationzw@gmail.com');
+        (isStoreStaff() && existing().ownerEmail == 'kotanationzw@gmail.com');
       allow create: if isValidId(staffId) && isAdmin() && isOwnerIncoming() &&
         isValidStaffAccount(incoming()) && incoming().createdAt == request.time;
       allow update: if isValidId(staffId) && isAdmin() && isOwnerResource() &&

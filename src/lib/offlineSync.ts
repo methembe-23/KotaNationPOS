@@ -904,9 +904,11 @@ export const syncAllOnlineData = async (params: {
         .then(async (r) => {
           if (r.ok) {
             const d = await r.json();
-            safeStorage.setItem("synced_users", JSON.stringify(d));
-            await setCacheItem("synced_users", d);
-            result.refreshedCaches.push("users");
+            if (Array.isArray(d) && d.length > 0) {
+              safeStorage.setItem("synced_users", JSON.stringify(d));
+              await setCacheItem("synced_users", d);
+              result.refreshedCaches.push("users");
+            }
           }
         })
         .catch(() => {}),

@@ -34,6 +34,11 @@ import {
   queueOfflineMutation,
 } from "../lib/offlineSync";
 import { safeStorage } from "../lib/safeStorage";
+import {
+  subscribeInventoryItems,
+  subscribeStockMovements,
+} from "../lib/firestoreApi";
+import { auth } from "../lib/firebase";
 
 interface InventoryItem {
   id: number;
@@ -114,7 +119,7 @@ export default function InventoryManager() {
     reason: "Supplier Restock Delivery",
   });
 
-  const { fetchWithAuth } = useAuth();
+  const { fetchWithAuth, token } = useAuth();
   const { formatCurrency, zarRate, currency } = useCurrency();
   const safeZarRate = zarRate > 0 ? zarRate : 18.5;
 
@@ -131,8 +136,22 @@ export default function InventoryManager() {
         }
       })
       .catch(() => {});
-    fetchInventory();
-    fetchMovements();
+
+    let unsubInv: (() => void) | null = null;
+    let unsubMov: (() => void) | null = null;
+    if (auth.currentUser) {
+      unsubInv = subscribeInventoryItems((liveItems) => {
+        persistLocalInventory(liveItems);
+      });
+      unsubMov = subscribeStockMovements((liveMovs) => {
+        setMovements(liveMovs);
+        setCacheItem("stock_movements", liveMovs).catch(() => {});
+      });
+    } else {
+      fetchInventory();
+      fetchMovements();
+    }
+
     const onSynced = (evt: Event) => {
       const detail = evt instanceof CustomEvent ? evt.detail : null;
       if (detail && Array.isArray(detail.refreshedCaches)) {
@@ -156,12 +175,18 @@ export default function InventoryManager() {
         }
         return;
       }
-      fetchInventory();
-      fetchMovements();
+      if (!auth.currentUser) {
+        fetchInventory();
+        fetchMovements();
+      }
     };
     window.addEventListener("kota-data-synced", onSynced);
-    return () => window.removeEventListener("kota-data-synced", onSynced);
-  }, []);
+    return () => {
+      if (unsubInv) unsubInv();
+      if (unsubMov) unsubMov();
+      window.removeEventListener("kota-data-synced", onSynced);
+    };
+  }, [token]);
 
   const persistLocalInventory = (nextItems: InventoryItem[]) => {
     setItems(nextItems);

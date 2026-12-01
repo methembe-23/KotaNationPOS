@@ -32,7 +32,12 @@ import { useCurrency } from "../App";
 import { safeStorage } from "../lib/safeStorage";
 import { bluetoothPrinter, type PairedPrinterInfo } from "../lib/bluetoothPrinter";
 import { print58mmThermalSlip, preloadReceiptLogo } from "../lib/receiptPrint58mm";
-import { warmPosCheckoutCaches } from "../lib/firestoreApi";
+import {
+  warmPosCheckoutCaches,
+  subscribeInventoryItems,
+  subscribeRecentPosSales,
+} from "../lib/firestoreApi";
+import { auth } from "../lib/firebase";
 import {
   queueOfflineSale,
   queueOfflineMutation,
@@ -211,7 +216,7 @@ export default function POS({
   const [closingCountInput, setClosingCountInput] = useState("");
   const [tillNotesInput, setTillNotesInput] = useState("");
 
-  const { fetchWithAuth, user, setShowLicenseExpiredModal, logoutState } = useAuth();
+  const { fetchWithAuth, user, token, setShowLicenseExpiredModal, logoutState } = useAuth();
   const { formatCurrency, currency, zarRate } = useCurrency();
 
   const showToast = (text: string, type: "success" | "error" = "success") => {
@@ -481,11 +486,42 @@ export default function POS({
   };
 
   useEffect(() => {
+    let unsubInventory: (() => void) | null = null;
+    let unsubSales: (() => void) | null = null;
+    let tillRefreshTimer: number | null = null;
+
+    if (auth.currentUser) {
+      unsubInventory = subscribeInventoryItems((liveItems) => {
+        setItems(liveItems);
+        safeStorage.setItem("pos_inventory_cache", JSON.stringify(liveItems));
+        setCacheItem("inventory", liveItems).catch(() => {});
+      });
+      unsubSales = subscribeRecentPosSales((liveSales) => {
+        setRecentSales(liveSales);
+        setLoadingHistory(false);
+        setCacheItem("pos_sales", liveSales).catch(() => {});
+        if (tillRefreshTimer) window.clearTimeout(tillRefreshTimer);
+        tillRefreshTimer = window.setTimeout(() => {
+          void fetchTodayTillShift();
+        }, 200);
+      });
+    } else {
+      fetchInventory();
+    }
+
+    return () => {
+      if (unsubInventory) unsubInventory();
+      if (unsubSales) unsubSales();
+      if (tillRefreshTimer) window.clearTimeout(tillRefreshTimer);
+    };
+  }, [token]);
+
+  useEffect(() => {
     void preloadReceiptLogo();
     void warmPosCheckoutCaches();
-    fetchInventory();
     fetchSettings();
     fetchTodayTillShift();
+
     const syncPrinterState = () => {
       setPrinterConnected(bluetoothPrinter.isConnected());
       setPairedPrinter(bluetoothPrinter.getPairedPrinter());

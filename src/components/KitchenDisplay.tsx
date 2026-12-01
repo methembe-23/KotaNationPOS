@@ -12,7 +12,8 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { print58mmThermalSlip } from "../lib/receiptPrint58mm";
-import { apiFetch } from "../lib/firestoreApi";
+import { apiFetch, subscribeKitchenTickets } from "../lib/firestoreApi";
+import { auth } from "../lib/firebase";
 import {
   getCacheItem,
   setCacheItem,
@@ -112,17 +113,30 @@ export default function KitchenDisplay({
         }
       })
       .catch(() => {});
-    fetchTickets();
-    const interval = setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        fetchTickets();
-      }
-    }, 10000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        fetchTickets();
-      }
-    };
+
+    let unsubLiveKds: (() => void) | null = null;
+    if (auth.currentUser) {
+      unsubLiveKds = subscribeKitchenTickets(
+        { includeCompleted: showCompleted, date: todayLocal },
+        (liveTickets) => {
+          getCacheItem<KitchenTicket[]>("kds_tickets")
+            .then((existingCache) => {
+              const offlineLocalTickets = (existingCache || []).filter((t) => t.id < 0);
+              const mergedAll = [...offlineLocalTickets, ...liveTickets];
+              setCacheItem("kds_tickets", mergedAll).catch(() => {});
+              setTickets(applyTicketFilter(mergedAll, getLocalDateKey(new Date())));
+              setLoading(false);
+            })
+            .catch(() => {
+              setTickets(applyTicketFilter(liveTickets, getLocalDateKey(new Date())));
+              setLoading(false);
+            });
+        },
+      );
+    } else {
+      fetchTickets();
+    }
+
     const onSynced = (evt: Event) => {
       const detail = evt instanceof CustomEvent ? evt.detail : null;
       if (
@@ -141,15 +155,15 @@ export default function KitchenDisplay({
           .catch(() => {});
         return;
       }
-      fetchTickets();
+      if (!auth.currentUser) {
+        fetchTickets();
+      }
     };
     const onOfflineUpdated = () => fetchTickets();
-    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("kota-data-synced", onSynced);
     window.addEventListener("kota-offline-kds-updated", onOfflineUpdated);
     return () => {
-      clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (unsubLiveKds) unsubLiveKds();
       window.removeEventListener("kota-data-synced", onSynced);
       window.removeEventListener("kota-offline-kds-updated", onOfflineUpdated);
     };

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "./AuthContext";
 import { getCacheItem, setCacheItem } from "../lib/offlineSync";
+import { syncAllStaffForOfflineLogin } from "../lib/firestoreApi";
 
 interface StaffUser {
   id: number;
@@ -137,6 +138,11 @@ export default function UserManagement({
         setPassword("");
         setRole("CASHIER");
         fetchUsers();
+        syncAllStaffForOfflineLogin()
+          .then((list) => {
+            if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
+          })
+          .catch(() => {});
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to create user", "error");
@@ -156,6 +162,11 @@ export default function UserManagement({
         showToast(`Removed user ${u.username}`);
         setPendingDeleteUser(null);
         fetchUsers();
+        syncAllStaffForOfflineLogin()
+          .then((list) => {
+            if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
+          })
+          .catch(() => {});
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to delete user", "error");
@@ -182,6 +193,11 @@ export default function UserManagement({
         showToast(`Updated password for ${resetUser.username}`);
         setResetUser(null);
         setNewPassword("");
+        syncAllStaffForOfflineLogin()
+          .then((list) => {
+            if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
+          })
+          .catch(() => {});
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.error || "Failed to update password", "error");

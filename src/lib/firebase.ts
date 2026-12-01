@@ -7,11 +7,28 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  persistentSingleTabManager,
   type Firestore,
 } from "firebase/firestore";
-import firebaseConfig from "../../firebase-applet-config.json";
+import appletFirebaseConfig from "../../firebase-applet-config.json";
 
-const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const firebaseConfig = {
+  ...appletFirebaseConfig,
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletFirebaseConfig.apiKey,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || appletFirebaseConfig.authDomain,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || appletFirebaseConfig.projectId,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || appletFirebaseConfig.storageBucket,
+  messagingSenderId:
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletFirebaseConfig.messagingSenderId,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || appletFirebaseConfig.appId,
+};
+
+export const databaseId =
+  import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+  appletFirebaseConfig.firestoreDatabaseId ||
+  "ai-studio-remixkotanation-21d8edb2-9577-4d73-aaa1-187f6b5107e9";
+
+export const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 
 function createDb(): Firestore {
   if (typeof window !== "undefined") {
@@ -23,13 +40,25 @@ function createDb(): Firestore {
             tabManager: persistentMultipleTabManager(),
           }),
         },
-        firebaseConfig.firestoreDatabaseId,
+        databaseId,
       );
     } catch {
-      // Fallback if already initialized or IndexedDB persistence is unavailable
+      try {
+        return initializeFirestore(
+          app,
+          {
+            localCache: persistentLocalCache({
+              tabManager: persistentSingleTabManager({}),
+            }),
+          },
+          databaseId,
+        );
+      } catch {
+        // Fallback if already initialized or IndexedDB persistence is unavailable
+      }
     }
   }
-  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  return getFirestore(app, databaseId);
 }
 
 export const db = createDb();

@@ -10,9 +10,11 @@ import { onAuthStateChanged, signOut } from "firebase/auth";
 import { auth } from "../lib/firebase";
 import {
   apiFetch,
+  clearRealtimeListeners,
   ensureAuthenticatedUserProfile,
   seedDefaultDataInFirestore,
   setActivePosOperator,
+  syncAllStaffForOfflineLogin,
 } from "../lib/firestoreApi";
 import { safeStorage } from "../lib/safeStorage";
 import {
@@ -221,6 +223,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       safeStorage.removeItem(SESSION_LOGIN_DATE_KEY);
       safeStorage.removeItem(SESSION_LAST_ACTIVITY_KEY);
       setActivePosOperator(null);
+      clearRealtimeListeners();
       setToken(null);
       setUser(null);
       setInactivityCountdown(null);
@@ -459,14 +462,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
               });
             }
 
-            apiFetch("/api/sync-login-data", {
-              headers: { Authorization: `Bearer ${token}` },
-            })
-              .then((sr) => (sr.ok ? sr.json() : null))
-              .then((sd) => {
-                if (sd) {
-                  safeStorage.setItem("synced_users", JSON.stringify(sd));
-                  setCacheItem("synced_users", sd).catch(() => {});
+            syncAllStaffForOfflineLogin()
+              .then((usersList) => {
+                if (usersList.length > 0) {
+                  setCacheItem("synced_users", usersList).catch(() => {});
                 }
               })
               .catch(() => {});
@@ -566,14 +565,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       setUser(normalized);
 
       if (newToken && !newToken.startsWith("offline-token")) {
-        apiFetch("/api/sync-login-data", {
-          headers: { Authorization: `Bearer ${newToken}` },
-        })
-          .then((sr) => (sr.ok ? sr.json() : null))
-          .then((sd) => {
-            if (sd) {
-              safeStorage.setItem("synced_users", JSON.stringify(sd));
-              setCacheItem("synced_users", sd).catch(() => {});
+        syncAllStaffForOfflineLogin()
+          .then((usersList) => {
+            if (usersList.length > 0) {
+              setCacheItem("synced_users", usersList).catch(() => {});
             }
           })
           .catch(() => {});
@@ -654,6 +649,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
               console.error("Firestore seed warning:", err),
             );
           }
+          // Seed complete staff directory for offline login on first online connection
+          syncAllStaffForOfflineLogin()
+            .then((usersList) => {
+              if (usersList.length > 0) {
+                setCacheItem("synced_users", usersList).catch(() => {});
+              }
+            })
+            .catch(() => {});
         } catch (err: any) {
           if (
             err?.status !== 401 &&
@@ -672,8 +675,22 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
 
     initAuthListener();
 
+    const handleOnlineReconnect = () => {
+      if (auth.currentUser) {
+        syncAllStaffForOfflineLogin()
+          .then((usersList) => {
+            if (usersList.length > 0) {
+              setCacheItem("synced_users", usersList).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("online", handleOnlineReconnect);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("online", handleOnlineReconnect);
       if (unsub) unsub();
     };
   }, [logoutState, performFirebaseSignOut]);
