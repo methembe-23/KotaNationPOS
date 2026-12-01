@@ -6,7 +6,11 @@ import React, {
   useCallback,
   useRef,
 } from "react";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+} from "firebase/auth";
 import { auth } from "../lib/firebase";
 import {
   apiFetch,
@@ -14,6 +18,8 @@ import {
   ensureAuthenticatedUserProfile,
   seedDefaultDataInFirestore,
   setActivePosOperator,
+  subscribeDbWipeMarker,
+  subscribeLicenseExpiry,
   syncAllStaffForOfflineLogin,
 } from "../lib/firestoreApi";
 import { safeStorage } from "../lib/safeStorage";
@@ -27,7 +33,25 @@ import {
   saveLicenseSnapshotToIDB,
   getLicenseSnapshotFromIDB,
   setCacheItem,
+  pruneOfflineQueuesBefore,
+  clearOperationalCachesOnly,
 } from "../lib/offlineSync";
+
+// Volatile in-memory-only credentials (never persisted to storage) used solely to
+// silently upgrade an offline-signed-in terminal to a live Firebase Auth session
+// when connectivity returns so queued offline transactions auto-sync seamlessly.
+interface PendingOnlineUpgradeCreds {
+  email: string;
+  password: string;
+  user: any;
+}
+let pendingOnlineUpgradeCreds: PendingOnlineUpgradeCreds | null = null;
+
+export function setPendingOnlineUpgradeCredentials(
+  creds: PendingOnlineUpgradeCreds | null,
+) {
+  pendingOnlineUpgradeCreds = creds;
+}
 
 export interface AuthUser {
   id: number;
@@ -223,6 +247,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       safeStorage.removeItem(SESSION_LOGIN_DATE_KEY);
       safeStorage.removeItem(SESSION_LAST_ACTIVITY_KEY);
       setActivePosOperator(null);
+      setPendingOnlineUpgradeCredentials(null);
       clearRealtimeListeners();
       setToken(null);
       setUser(null);
@@ -316,16 +341,46 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   }, [applyLicenseSnapshot, evaluateAndEnforceOfflineLicense]);
 
   useEffect(() => {
-    // Wait until Firebase Auth settles so /api/license can read Firestore when signed in
+    // Live Firestore listener keeps Login screen & active sessions in instant sync with actual license
+    const unsubLicense = subscribeLicenseExpiry((meta) => {
+      applyLicenseSnapshot({
+        expiryDate: meta.expiryDate,
+        expired: Boolean(meta.expired),
+        serverNow: meta.serverNow,
+        licenseSignature: meta.licenseSignature,
+      });
+    });
+    return () => unsubLicense();
+  }, [applyLicenseSnapshot]);
+
+  useEffect(() => {
+    // Wait until Firebase Auth settles then verify authoritative license from Firestore
     if (!token && !firebaseAuthLoading) {
       refreshLicense();
     }
+    const handleOnlineLicenseSync = () => {
+      void refreshLicense();
+    };
+    window.addEventListener("online", handleOnlineLicenseSync);
+    return () => window.removeEventListener("online", handleOnlineLicenseSync);
   }, [token, firebaseAuthLoading, refreshLicense]);
 
   const fetchWithAuth = useCallback(
     async (url: string, options: RequestInit = {}) => {
       const activeToken = token || safeStorage.getItem("token");
       const method = (options.method || "GET").toUpperCase();
+      const isOfflineSession = Boolean(activeToken && activeToken.startsWith("offline-token"));
+
+      // Prevent offline mutations from returning 401 and accidentally kicking the cashier out
+      if (
+        method !== "GET" &&
+        url !== "/api/system/wipe-database" &&
+        ((typeof navigator !== "undefined" && !navigator.onLine) ||
+          (isOfflineSession && !auth.currentUser))
+      ) {
+        throw new TypeError("Offline: transaction queued locally");
+      }
+
       const headers = new Headers(options.headers || {});
       if (activeToken && activeToken !== "null" && activeToken !== "undefined") {
         headers.set("Authorization", `Bearer ${activeToken}`);
@@ -357,6 +412,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       }
 
       if (res.status === 401) {
+        // Never log out a user who is operating offline with an offline session token
+        if (isOfflineSession || (typeof navigator !== "undefined" && !navigator.onLine)) {
+          throw new TypeError("Offline session: deferring cloud call until online");
+        }
         logoutState();
       } else if (res.status === 403) {
         try {
@@ -675,7 +734,62 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
 
     initAuthListener();
 
+    const attemptOfflineSessionUpgrade = async () => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const activeToken = safeStorage.getItem("token");
+      if (!activeToken || !activeToken.startsWith("offline-token")) return;
+
+      try {
+        if (!auth.currentUser && pendingOnlineUpgradeCreds) {
+          const { email, password } = pendingOnlineUpgradeCreds;
+          const userPart = email.split("@")[0];
+          const candidates = email.includes("@")
+            ? [email, `${userPart}@mufasatakeaways.local`, `${userPart}@mufasarestaurant.local`]
+            : [`${userPart}@mufasatakeaways.local`, `${userPart}@mufasarestaurant.local`];
+          const uniqueCandidates = Array.from(new Set(candidates));
+          for (const candidateEmail of uniqueCandidates) {
+            try {
+              await signInWithEmailAndPassword(auth, candidateEmail, password);
+              break;
+            } catch {
+              // try next candidate
+            }
+          }
+        }
+
+        if (auth.currentUser) {
+          const cachedUserStr = safeStorage.getItem("user");
+          const parsedUser = cachedUserStr ? normalizeUser(JSON.parse(cachedUserStr)) : null;
+          if (parsedUser) {
+            setActivePosOperator({
+              id: Number(parsedUser.id) || 1,
+              email: parsedUser.email || auth.currentUser.email || "",
+              name: parsedUser.name || parsedUser.username,
+              username: parsedUser.username,
+              role: parsedUser.role,
+              branch: parsedUser.branch || "MAIN",
+            });
+            const upgradedToken = `fb-staff-${parsedUser.id}-${Date.now()}`;
+            safeStorage.setItem("token", upgradedToken);
+            justLoggedInTokenRef.current = upgradedToken;
+            setPendingOnlineUpgradeCredentials(null);
+            setToken(upgradedToken);
+            syncAllStaffForOfflineLogin()
+              .then((usersList) => {
+                if (usersList.length > 0) {
+                  setCacheItem("synced_users", usersList).catch(() => {});
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      } catch {
+        // Retry on next online event
+      }
+    };
+
     const handleOnlineReconnect = () => {
+      void attemptOfflineSessionUpgrade();
       if (auth.currentUser) {
         syncAllStaffForOfflineLogin()
           .then((usersList) => {
@@ -688,12 +802,33 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     };
     window.addEventListener("online", handleOnlineReconnect);
 
+    // Also upgrade immediately if we opened/reconnected while holding an offline token
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      void attemptOfflineSessionUpgrade();
+    }
+
     return () => {
       cancelled = true;
       window.removeEventListener("online", handleOnlineReconnect);
       if (unsub) unsub();
     };
   }, [logoutState, performFirebaseSignOut]);
+
+  // Real-time anti-backslide listener: if Super Admin wipes DB on another terminal,
+  // immediately discard pre-wipe queued offline items and flush stale operational caches
+  useEffect(() => {
+    if (!token || token.startsWith("offline-token") || !auth.currentUser) return;
+    const unsubWipe = subscribeDbWipeMarker((wipeTs) => {
+      const lastSeen = parseInt(safeStorage.getItem("last_seen_db_wiped_at") || "0", 10);
+      if (wipeTs > (Number.isFinite(lastSeen) ? lastSeen : 0)) {
+        safeStorage.setItem("last_seen_db_wiped_at", String(wipeTs));
+        void pruneOfflineQueuesBefore(wipeTs)
+          .then(() => clearOperationalCachesOnly())
+          .catch(() => {});
+      }
+    });
+    return () => unsubWipe();
+  }, [token]);
 
   const isAuthenticated = Boolean(user && token);
 

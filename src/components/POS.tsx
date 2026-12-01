@@ -865,11 +865,24 @@ export default function POS({
     };
 
     try {
+      // Go directly to instant local offline checkout if offline or operating on an offline session
+      if (
+        (typeof navigator !== "undefined" && !navigator.onLine) ||
+        !auth.currentUser ||
+        Boolean(token && token.startsWith("offline-token"))
+      ) {
+        throw new Error("OFFLINE_CHECKOUT");
+      }
+
       const res = await fetchWithAuth("/api/pos/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(checkoutPayload),
       });
+
+      if (res.status >= 500 || res.status === 0) {
+        throw new Error("SERVER_UNAVAILABLE");
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -1059,28 +1072,35 @@ export default function POS({
         await setCacheItem("kds_tickets", [kdsEntry, ...cachedKds]);
         window.dispatchEvent(new Event("kota-offline-kds-updated"));
 
+        const offlineHistoryEntry = {
+          id: offlineId,
+          ticketNumber: offlineTicketNum,
+          orderType,
+          timestamp: nowIso,
+          date: nowIso,
+          cashierName: user?.username || "CASHIER",
+          paymentMethod,
+          cookingNotes: orderNotes.trim(),
+          totalAmount: totalUSD,
+          subtotalAmount: subtotalUSD,
+          taxAmount: taxUSD,
+          amountPaid: Number(exactTenderedUSD.toFixed(2)),
+          changeAmount: Number(exactChangeUSD.toFixed(2)),
+          items: payloadItems.map((pi) => ({
+            id: pi.id,
+            itemId: pi.id,
+            name: pi.name,
+            itemName: pi.name,
+            category: pi.category,
+            itemCategory: pi.category,
+            quantity: pi.quantity,
+            unitPrice: pi.unitPrice,
+            totalCost: pi.totalCost,
+          })),
+        };
+        setRecentSales((prev) => [offlineHistoryEntry, ...prev.slice(0, 99)]);
         const cachedSales = (await getCacheItem<any[]>("pos_sales")) || [];
-        await setCacheItem("pos_sales", [
-          {
-            id: offlineId,
-            ticketNumber: offlineTicketNum,
-            timestamp: nowIso,
-            cashierName: user?.username || "CASHIER",
-            paymentMethod,
-            totalAmount: totalUSD,
-            subtotalAmount: subtotalUSD,
-            taxAmount: taxUSD,
-            amountPaid: Number(exactTenderedUSD.toFixed(2)),
-            changeAmount: Number(exactChangeUSD.toFixed(2)),
-            items: payloadItems.map((pi) => ({
-              itemName: pi.name,
-              quantity: pi.quantity,
-              unitPrice: pi.unitPrice,
-              totalCost: pi.totalCost,
-            })),
-          },
-          ...cachedSales,
-        ]);
+        await setCacheItem("pos_sales", [offlineHistoryEntry, ...cachedSales.slice(0, 99)]);
 
         // Automatically recalculate & save today's End of Day summary in offline cache
         computeAndCacheDailyEodFromLocal(getLocalDateString())

@@ -190,7 +190,12 @@ export default function KitchenDisplay({
     };
 
     try {
-      if (ticketId < 0 || !navigator.onLine) {
+      if (
+        ticketId < 0 ||
+        !navigator.onLine ||
+        !auth.currentUser ||
+        Boolean(token && token.startsWith("offline-token"))
+      ) {
         throw new Error("OFFLINE");
       }
       const res = await apiFetch(`/api/kds/tickets/${ticketId}/status`, {
@@ -203,6 +208,8 @@ export default function KitchenDisplay({
       });
       if (res.ok) {
         await updateLocalCacheAndState();
+      } else if (res.status >= 500 || res.status === 401) {
+        throw new Error("OFFLINE");
       }
     } catch {
       // Offline: update local KDS cache immediately & queue mutation for server tickets

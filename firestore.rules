@@ -391,7 +391,7 @@ service cloud.firestore {
       allow get: if isValidId(staffId) && isSignedIn() && (resource == null || ((isAdmin() || existing().email == request.auth.token.email) && isOwnerResource()));
       allow list: if isBootstrappedAdmin() ||
         (isSignedIn() && existing().email == request.auth.token.email) ||
-        (isStoreStaff() && existing().ownerEmail == 'kotanationzw@gmail.com');
+        isOwnerListResource();
       allow create: if isValidId(staffId) && isAdmin() && isOwnerIncoming() &&
         isValidStaffAccount(incoming()) && incoming().createdAt == request.time;
       allow update: if isValidId(staffId) && isAdmin() && isOwnerResource() &&
@@ -404,7 +404,10 @@ service cloud.firestore {
     }
 
     match /app_settings/{settingKey} {
-      allow get: if isValidId(settingKey) && isStoreStaff() && (resource == null || isOwnerResource());
+      allow get: if isValidId(settingKey) && (
+        settingKey == 'license_expiry_date' ||
+        (isStoreStaff() && (resource == null || isOwnerResource()))
+      );
       allow list: if isOwnerListResource();
       allow create: if isValidId(settingKey) && isAdmin() && isOwnerIncoming() &&
         isValidAppSetting(incoming()) && incoming().updatedAt == request.time;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { useAuth } from "./AuthContext.tsx";
-import { apiFetch } from "../lib/firestoreApi";
-import { clearAllOfflineCaches } from "../lib/offlineSync";
+import { apiFetch, syncAllStaffForOfflineLogin } from "../lib/firestoreApi";
+import { clearAllOfflineCaches, setCacheItem } from "../lib/offlineSync";
 import CloudBackupPanel from "./CloudBackupPanel";
 import {
   ShieldCheck,
@@ -39,6 +39,20 @@ export default function LicenseManager() {
   const [reseedDefaults, setReseedDefaults] = useState(false);
   const [isWiping, setIsWiping] = useState(false);
   const [wipeError, setWipeError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true,
+  );
+
+  useEffect(() => {
+    const goOnline = () => setIsOnline(true);
+    const goOffline = () => setIsOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, []);
 
   const fetchLicenseDetails = async () => {
     setLoading(true);
@@ -136,6 +150,12 @@ export default function LicenseManager() {
   const handleWipeDatabase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isWiping) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setWipeError(
+        "Super Admin must be online to wipe the database. Reconnect to the internet and try again.",
+      );
+      return;
+    }
     if (wipeConfirmText.trim().toUpperCase() !== "WIPE DATABASE") {
       setWipeError('Please type "WIPE DATABASE" exactly to continue.');
       return;
@@ -160,6 +180,11 @@ export default function LicenseManager() {
       const data = await res.json();
       if (res.ok) {
         await clearAllOfflineCaches();
+        syncAllStaffForOfflineLogin({ replaceExisting: true })
+          .then((list) => {
+            if (list.length > 0) setCacheItem("synced_users", list).catch(() => {});
+          })
+          .catch(() => {});
         setShowWipeModal(false);
         setWipeConfirmText("");
         setWipePassword("");
@@ -173,7 +198,9 @@ export default function LicenseManager() {
         setWipeError(data.error || "Failed to wipe database.");
       }
     } catch {
-      setWipeError("Network error while attempting to wipe the database.");
+      setWipeError(
+        "Super Admin must be online to wipe the database. Check your internet connection and try again.",
+      );
     } finally {
       setIsWiping(false);
     }
@@ -408,16 +435,29 @@ export default function LicenseManager() {
 
           <button
             type="button"
+            disabled={!isOnline}
+            title={
+              !isOnline
+                ? "Super Admin must be online to wipe the database"
+                : "Wipe Database & Restart"
+            }
             onClick={() => {
+              if (!isOnline) {
+                setFeedback({
+                  type: "error",
+                  message: "Super Admin must be online to wipe the database.",
+                });
+                return;
+              }
               setWipeConfirmText("");
               setWipePassword("");
               setWipeError(null);
               setShowWipeModal(true);
             }}
-            className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-            <span>Wipe Database &amp; Restart</span>
+            <span>{isOnline ? "Wipe Database & Restart" : "Online Required to Wipe"}</span>
           </button>
         </div>
       </div>
@@ -525,6 +565,7 @@ export default function LicenseManager() {
               <button
                 type="submit"
                 disabled={
+                  !isOnline ||
                   isWiping ||
                   wipeConfirmText.trim().toUpperCase() !== "WIPE DATABASE" ||
                   !wipePassword.trim()

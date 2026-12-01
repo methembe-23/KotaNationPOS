@@ -1,6 +1,10 @@
 import { openDB, type IDBPDatabase } from "idb";
 import { safeStorage } from "./safeStorage";
-import { apiFetch } from "./firestoreApi";
+import {
+  apiFetch,
+  getServerDbWipedAt,
+  syncAllStaffForOfflineLogin,
+} from "./firestoreApi";
 import {
   persistVerifiedLicenseSnapshot,
   type StoredLicenseSnapshot,
@@ -476,7 +480,7 @@ export const syncOfflineSales = async (
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(sale),
+        body: JSON.stringify({ ...sale, isOfflineSync: true }),
       });
       if (res.ok) {
         const deleteTx = db.transaction(STORE_SALES, "readwrite");
@@ -834,6 +838,25 @@ export const syncAllOnlineData = async (params: {
       return result;
     }
 
+    // 1.5. Anti-backslide barrier: if Super Admin wiped the DB while this device was offline,
+    // discard any pre-wipe queued sales/mutations and flush stale operational caches BEFORE pushing
+    if (isRealJwt) {
+      try {
+        const serverWipedAt = await getServerDbWipedAt();
+        const lastSeenWipedAt = parseInt(
+          safeStorage.getItem("last_seen_db_wiped_at") || "0",
+          10,
+        );
+        if (serverWipedAt && serverWipedAt > (Number.isFinite(lastSeenWipedAt) ? lastSeenWipedAt : 0)) {
+          await pruneOfflineQueuesBefore(serverWipedAt);
+          await clearOperationalCachesOnly();
+          safeStorage.setItem("last_seen_db_wiped_at", String(serverWipedAt));
+        }
+      } catch {
+        // ignore transient errors
+      }
+    }
+
     // 2. Push queued offline records if we have a real server JWT
     if (isRealJwt && token) {
       const [salesLogs, orderLogs, mutLogs] = await Promise.all([
@@ -899,16 +922,12 @@ export const syncAllOnlineData = async (params: {
         })
         .catch(() => {}),
 
-      // Offline login staff credentials (hashed)
-      fetchWithAuth("/api/sync-login-data")
-        .then(async (r) => {
-          if (r.ok) {
-            const d = await r.json();
-            if (Array.isArray(d) && d.length > 0) {
-              safeStorage.setItem("synced_users", JSON.stringify(d));
-              await setCacheItem("synced_users", d);
-              result.refreshedCaches.push("users");
-            }
+      // Offline login staff credentials (hashed) — server-fresh sync
+      syncAllStaffForOfflineLogin()
+        .then(async (list) => {
+          if (Array.isArray(list) && list.length > 0) {
+            await setCacheItem("synced_users", list);
+            result.refreshedCaches.push("users");
           }
         })
         .catch(() => {}),
@@ -1028,18 +1047,102 @@ export const syncAllOnlineData = async (params: {
 };
 
 /**
+ * Removes any queued offline sales, order actions, or mutations recorded BEFORE a
+ * Super Admin database wipe timestamp so stale offline tablets never push deleted
+ * records back into a freshly wiped production database.
+ */
+export const pruneOfflineQueuesBefore = async (cutoffMs: number): Promise<number> => {
+  let removed = 0;
+  try {
+    const db = await initDB();
+    for (const storeName of [STORE_SALES, STORE_ORDER_ACTIONS, STORE_MUTATIONS]) {
+      const readTx = db.transaction(storeName, "readonly");
+      const allRows = await readTx.store.getAll();
+      const staleIds = allRows
+        .filter((row: any) => (Number(row.timestamp) || 0) < cutoffMs)
+        .map((row: any) => row.id)
+        .filter((id: any) => id !== undefined && id !== null);
+      if (staleIds.length > 0) {
+        const delTx = db.transaction(storeName, "readwrite");
+        for (const id of staleIds) {
+          await delTx.store.delete(id);
+          removed++;
+        }
+        await delTx.done;
+      }
+    }
+  } catch {
+    // ignore IndexedDB prune errors
+  }
+  if (removed > 0) {
+    window.dispatchEvent(new Event("kota-pending-sync-changed"));
+  }
+  return removed;
+};
+
+/**
+ * Clears operational data caches (inventory, sales, KDS, finance) without deleting
+ * offline auth credentials (synced_users), verified license snapshots, or post-wipe queues.
+ */
+export const clearOperationalCachesOnly = async (): Promise<void> => {
+  try {
+    const db = await initDB();
+    const preservedUsers = await db.get(STORE_CACHE, "synced_users").catch(() => null);
+    const preservedLicense = await db.get(STORE_CACHE, "license_snapshot").catch(() => null);
+    await db.clear(STORE_CACHE);
+    if (preservedUsers) {
+      await db.put(STORE_CACHE, preservedUsers).catch(() => {});
+    }
+    if (preservedLicense) {
+      await db.put(STORE_CACHE, preservedLicense).catch(() => {});
+    }
+  } catch {
+    // ignore IndexedDB clear errors
+  }
+
+  const keysToRemove = [
+    "pos_inventory_cache",
+    "mufasa_last_synced_at",
+    "idb_fallback_inventory",
+    "idb_fallback_pos_sales",
+    "idb_fallback_kds_tickets",
+    "idb_fallback_stock_movements",
+    "idb_fallback_expenses",
+    "idb_fallback_financial_report",
+    "idb_fallback_analytics",
+    "idb_fallback_feedback",
+    "idb_fallback_voided_receipts",
+    "idb_fallback_eod_summaries_by_date",
+    "idb_fallback_eod_summary_latest",
+  ];
+  for (const k of keysToRemove) {
+    safeStorage.removeItem(k);
+  }
+  window.dispatchEvent(new Event("kota-data-synced"));
+};
+
+/**
  * Clears local offline queues and cached operational snapshots after a Super Admin
- * database wipe or backup restore while preserving authentication and paired printer settings.
+ * database wipe or backup restore while preserving offline staff credentials,
+ * verified license snapshot, authentication, and paired printer settings.
  */
 export const clearAllOfflineCaches = async (): Promise<void> => {
   try {
     const db = await initDB();
+    const preservedUsers = await db.get(STORE_CACHE, "synced_users").catch(() => null);
+    const preservedLicense = await db.get(STORE_CACHE, "license_snapshot").catch(() => null);
     await Promise.all([
       db.clear(STORE_SALES),
       db.clear(STORE_ORDER_ACTIONS),
       db.clear(STORE_MUTATIONS),
       db.clear(STORE_CACHE),
     ]);
+    if (preservedUsers) {
+      await db.put(STORE_CACHE, preservedUsers).catch(() => {});
+    }
+    if (preservedLicense) {
+      await db.put(STORE_CACHE, preservedLicense).catch(() => {});
+    }
   } catch {
     // ignore IndexedDB clear errors
   }

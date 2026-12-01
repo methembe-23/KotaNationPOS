@@ -413,6 +413,14 @@ function AppContent() {
           `Auto-synced ${result.pushedCount} offline record(s) & refreshed local cache`,
         );
         window.setTimeout(() => setAutoSyncToast(null), 4000);
+      } else if (result.offlineTokenSkippedPush) {
+        const pending = await getTotalPendingSyncCount().catch(() => 0);
+        if (pending > 0) {
+          setAutoSyncToast(
+            `Back online — ${pending} offline record(s) waiting. Sign in online to sync.`,
+          );
+          window.setTimeout(() => setAutoSyncToast(null), 5000);
+        }
       } else if (isReconnectEvent && result.refreshedCaches.length > 0) {
         setAutoSyncToast("Back online — local cache & license status synced");
         window.setTimeout(() => setAutoSyncToast(null), 3500);
@@ -421,9 +429,19 @@ function AppContent() {
 
     // Apply cached permissions synchronously first, then run full background sync after initial paint
     applyCachedRolePermissions();
-    const initialSyncTimer = window.setTimeout(() => {
-      runSync(false);
-    }, 1500);
+    let initialSyncTimer: number | null = null;
+    getTotalPendingSyncCount()
+      .then((count) => {
+        const delayMs = count > 0 ? 350 : 1500;
+        initialSyncTimer = window.setTimeout(() => {
+          runSync(count > 0);
+        }, delayMs);
+      })
+      .catch(() => {
+        initialSyncTimer = window.setTimeout(() => {
+          runSync(false);
+        }, 1500);
+      });
 
     // Pre-warm lazy tab chunks gently during idle time so switching tabs is instant
     const idlePrefetchTimer = window.setTimeout(() => {
@@ -441,7 +459,9 @@ function AppContent() {
 
     // Immediate auto-sync whenever tablet reconnects to the internet
     const handleReconnect = () => {
-      runSync(true);
+      window.setTimeout(() => {
+        runSync(true);
+      }, 450);
     };
     window.addEventListener("online", handleReconnect);
 
@@ -451,7 +471,7 @@ function AppContent() {
     }, 3 * 60 * 1000);
 
     return () => {
-      window.clearTimeout(initialSyncTimer);
+      if (initialSyncTimer !== null) window.clearTimeout(initialSyncTimer);
       window.clearTimeout(idlePrefetchTimer);
       window.removeEventListener("online", handleReconnect);
       window.clearInterval(syncInterval);

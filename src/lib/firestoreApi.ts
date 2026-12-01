@@ -4,7 +4,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -828,52 +830,211 @@ export function subscribeStockMovements(
   };
 }
 
-export async function syncAllStaffForOfflineLogin(): Promise<any[]> {
+export function subscribeLicenseExpiry(
+  onUpdate: (meta: ReturnType<typeof computeLicenseMeta>) => void,
+): () => void {
+  const ref = doc(db, "app_settings", "license_expiry_date");
+  return onSnapshot(
+    ref,
+    (snap) => {
+      const cacheUid = auth.currentUser?.uid || "__public__";
+      const fromCache = snap.metadata.fromCache;
+      if (snap.exists() && snap.data()?.value) {
+        const val = String(snap.data().value).trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+          licenseCache = { uid: cacheUid, value: val, expiresAt: Date.now() + 15_000 };
+          onUpdate(computeLicenseMeta(val));
+          return;
+        }
+      }
+      // Only fall back to default when the server explicitly confirmed the document does not exist
+      if (!snap.exists() && !fromCache) {
+        licenseCache = {
+          uid: cacheUid,
+          value: DEFAULT_LICENSE_EXPIRY,
+          expiresAt: Date.now() + 15_000,
+        };
+        onUpdate(computeLicenseMeta(DEFAULT_LICENSE_EXPIRY));
+      }
+    },
+    (err) => {
+      console.warn("License real-time sync warning:", err);
+    },
+  );
+}
+
+export function subscribeDbWipeMarker(
+  onWipeTimestamp: (wipeTs: number) => void,
+): () => void {
+  if (!auth.currentUser) return () => {};
+  const ref = doc(db, "app_settings", "db_wiped_at");
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists() && snap.data()?.value) {
+        const parsed = parseInt(String(snap.data().value), 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          onWipeTimestamp(parsed);
+        }
+      }
+    },
+    () => {
+      // Ignore permission/offline errors when signed out
+    },
+  );
+}
+
+export async function getServerDbWipedAt(): Promise<number | null> {
+  if (!auth.currentUser) return null;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return null;
+  try {
+    const snap = await getDocFromServer(doc(db, "app_settings", "db_wiped_at"));
+    if (snap.exists() && snap.data()?.value) {
+      const parsed = parseInt(String(snap.data().value), 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  } catch {
+    // Fallback to regular getDoc if server check transiently fails
+    try {
+      const snap = await getDoc(doc(db, "app_settings", "db_wiped_at"));
+      if (snap.exists() && snap.data()?.value) {
+        const parsed = parseInt(String(snap.data().value), 10);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function upsertSyncedUserForOfflineLogin(
+  userRecord: {
+    id?: number;
+    email?: string;
+    username?: string;
+    name?: string;
+    role?: string;
+    branch?: string;
+    passwordHash?: string;
+  },
+  rawPassword?: string,
+): any[] {
+  let existing: any[] = [];
+  try {
+    const raw = safeStorage.getItem("synced_users");
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) existing = parsed;
+  } catch {
+    existing = [];
+  }
+
+  const emailLower = String(userRecord.email || "").trim().toLowerCase();
+  const usernameNorm = String(userRecord.username || emailLower.split("@")[0] || "")
+    .trim()
+    .toUpperCase();
+  const key = (emailLower || usernameNorm).toLowerCase();
+  if (!key) return existing;
+
+  const existingMatch = existing.find((u) => {
+    const ue = String(u.email || "").trim().toLowerCase();
+    const uu = String(u.username || "").trim().toLowerCase();
+    return (emailLower && ue === emailLower) || (usernameNorm && uu === usernameNorm.toLowerCase());
+  });
+
+  const computedHash = rawPassword
+    ? bcrypt.hashSync(rawPassword, 8)
+    : userRecord.passwordHash || existingMatch?.passwordHash || "";
+
+  const nextEntry = {
+    id: Number(userRecord.id ?? existingMatch?.id ?? 1),
+    email: userRecord.email || existingMatch?.email || "",
+    username: usernameNorm || existingMatch?.username || "",
+    name: userRecord.name || existingMatch?.name || usernameNorm,
+    role: userRecord.role || existingMatch?.role || "CASHIER",
+    branch: userRecord.branch || existingMatch?.branch || "MAIN",
+    passwordHash: computedHash,
+  };
+
+  const map = new Map<string, any>();
+  for (const u of existing) {
+    const k = String(u.email || u.username || u.id).trim().toLowerCase();
+    if (k) map.set(k, u);
+  }
+  map.set(key, nextEntry);
+  const merged = Array.from(map.values());
+  safeStorage.setItem("synced_users", JSON.stringify(merged));
+  return merged;
+}
+
+export async function syncAllStaffForOfflineLogin(options?: {
+  replaceExisting?: boolean;
+}): Promise<any[]> {
   if (!auth.currentUser) return [];
   if (typeof navigator !== "undefined" && navigator.onLine === false) return [];
 
+  const ownerEmail = getOwnerEmail();
   let staffDocs: any[] = [];
+  let loadedFullList = false;
+
   try {
-    staffDocs = await listCollectionDocs("staff_accounts", { forceFresh: true });
+    const q = query(
+      collection(db, "staff_accounts"),
+      where("ownerEmail", "==", ownerEmail),
+    );
+    const snap = await getDocsFromServer(q);
+    staffDocs = snap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+    loadedFullList = true;
+    collectionListCache.set(`${auth.currentUser.uid}::${ownerEmail}::staff_accounts`, {
+      data: staffDocs,
+      expiresAt: Date.now() + (COLLECTION_TTL_MS.staff_accounts ?? 60_000),
+      staleUntil: Date.now() + COLLECTION_STALE_MS,
+    });
   } catch {
     try {
-      const ownQ = query(
-        collection(db, "staff_accounts"),
-        where("email", "==", auth.currentUser.email || ""),
-      );
-      const ownSnap = await getDocs(ownQ);
-      staffDocs = ownSnap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+      staffDocs = await listCollectionDocs("staff_accounts", { forceFresh: true });
+      loadedFullList = staffDocs.length > 0;
     } catch {
-      return [];
+      try {
+        const ownQ = query(
+          collection(db, "staff_accounts"),
+          where("email", "==", auth.currentUser.email || ""),
+        );
+        const ownSnap = await getDocs(ownQ);
+        staffDocs = ownSnap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+      } catch {
+        return [];
+      }
     }
   }
 
-  const usersList = staffDocs.map((u) => ({
-    id: u.id,
-    email: u.email,
-    username: u.username,
-    name: u.name,
-    role: u.role,
-    branch: u.branch,
-    passwordHash: u.passwordHash,
-  }));
+  const usersList = staffDocs
+    .filter((u) => Boolean(u.email || u.username))
+    .map((u) => ({
+      id: u.id,
+      email: u.email,
+      username: u.username,
+      name: u.name,
+      role: u.role,
+      branch: u.branch,
+      passwordHash: u.passwordHash,
+    }));
 
   if (usersList.length > 0) {
-    // Merge with any previously synced entries if only partial records were returned
     let finalUsers = usersList;
-    if (usersList.length === 1) {
+    if (!options?.replaceExisting && !loadedFullList) {
       try {
         const existingRaw = safeStorage.getItem("synced_users");
         const existing = existingRaw ? JSON.parse(existingRaw) : [];
-        if (Array.isArray(existing) && existing.length > 1) {
+        if (Array.isArray(existing) && existing.length > 0) {
           const map = new Map<string, any>();
           for (const u of existing) {
-            const k = String(u.email || u.username || u.id).toLowerCase();
-            map.set(k, u);
+            const k = String(u.email || u.username || u.id).trim().toLowerCase();
+            if (k) map.set(k, u);
           }
           for (const u of usersList) {
-            const k = String(u.email || u.username || u.id).toLowerCase();
-            map.set(k, u);
+            const k = String(u.email || u.username || u.id).trim().toLowerCase();
+            if (k) map.set(k, u);
           }
           finalUsers = Array.from(map.values());
         }
@@ -1191,11 +1352,26 @@ export async function seedDefaultDataInFirestore(force = false): Promise<void> {
         existingSettings,
         existingExpenses,
       ] = await Promise.all([
-        listCollectionDocs("staff_accounts"),
-        listCollectionDocs("inventory_items"),
-        listCollectionDocs("app_settings"),
-        listCollectionDocs("expenses"),
+        listCollectionDocs("staff_accounts", { forceFresh: force }),
+        listCollectionDocs("inventory_items", { forceFresh: force }),
+        listCollectionDocs("app_settings", { forceFresh: true }),
+        listCollectionDocs("expenses", { forceFresh: force }),
       ]);
+
+      const settingsMap = new Map<string, string>(
+        existingSettings.map((s: any) => [String(s.key || s._docId), String(s.value ?? "")]),
+      );
+      const isSkipSeed =
+        settingsMap.get("skip_default_seed") === "true" ||
+        settingsMap.get("system_initialized") === "true" ||
+        Boolean(settingsMap.get("db_wiped_at"));
+
+      // Never auto-reseed operational items/expenses/staff after a database has already been initialized or wiped
+      if (!force && isSkipSeed) {
+        seededForOwner = ownerEmail;
+        return;
+      }
+
       // Check if staff_accounts exist
       if (existingStaff.length === 0) {
         const seedUsers = [
@@ -1373,6 +1549,12 @@ export async function seedDefaultDataInFirestore(force = false): Promise<void> {
         await safeCommitBatch(batch, "expenses");
       }
 
+      // Mark system initialized so deleting items or wiping never triggers automatic backsliding
+      await upsertSetting("system_initialized", "true");
+      if (force) {
+        await upsertSetting("skip_default_seed", "false");
+      }
+
       seededForOwner = ownerEmail;
     } finally {
       seedInFlight = null;
@@ -1462,25 +1644,77 @@ function requireAdminRole(op: ActiveOperator) {
   }
 }
 
-async function getLicenseExpiryFromFirestore(): Promise<string> {
-  const uid = auth.currentUser?.uid;
-  if (!uid) {
-    licenseCache = null;
-    return DEFAULT_LICENSE_EXPIRY;
-  }
+async function getLicenseExpiryFromFirestore(options?: {
+  forceFresh?: boolean;
+  allowFallback?: boolean;
+}): Promise<string | null> {
+  const cacheUid = auth.currentUser?.uid || "__public__";
   const now = Date.now();
-  if (licenseCache && licenseCache.uid === uid && licenseCache.expiresAt > now) {
+  if (
+    !options?.forceFresh &&
+    licenseCache &&
+    licenseCache.uid === cacheUid &&
+    licenseCache.expiresAt > now
+  ) {
     return licenseCache.value;
   }
+
+  const ref = doc(db, "app_settings", "license_expiry_date");
+  const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+
+  // Prefer server read when online so Login screen and terminals always get the real license
+  if (isOnline) {
+    try {
+      const serverSnap = await getDocFromServer(ref);
+      if (serverSnap.exists() && serverSnap.data()?.value) {
+        const val = String(serverSnap.data().value).trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+          licenseCache = { uid: cacheUid, value: val, expiresAt: now + 15_000 };
+          return val;
+        }
+      }
+      if (!serverSnap.exists()) {
+        licenseCache = {
+          uid: cacheUid,
+          value: DEFAULT_LICENSE_EXPIRY,
+          expiresAt: now + 15_000,
+        };
+        return DEFAULT_LICENSE_EXPIRY;
+      }
+    } catch {
+      // Fall through to local persistent Firestore cache below
+    }
+  }
+
   try {
-    const snap = await getDoc(doc(db, "app_settings", "license_expiry_date"));
-    if (snap.exists() && snap.data().value) {
-      const val = String(snap.data().value);
-      licenseCache = { uid, value: val, expiresAt: now + 15_000 };
-      return val;
+    const snap = await getDoc(ref);
+    const fromCache = snap.metadata.fromCache;
+    if (snap.exists() && snap.data()?.value) {
+      const val = String(snap.data().value).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        licenseCache = { uid: cacheUid, value: val, expiresAt: now + 15_000 };
+        return val;
+      }
+    }
+    if (!snap.exists() && !fromCache) {
+      licenseCache = {
+        uid: cacheUid,
+        value: DEFAULT_LICENSE_EXPIRY,
+        expiresAt: now + 15_000,
+      };
+      return DEFAULT_LICENSE_EXPIRY;
     }
   } catch {
-    // Fallback gracefully
+    // Offline or unreadable — do NOT fabricate an active default date
+  }
+
+  if (options?.allowFallback === false) {
+    return null;
+  }
+
+  const cachedStored = safeStorage.getItem("mufasa_license_expiry");
+  if (cachedStored && /^\d{4}-\d{2}-\d{2}$/.test(cachedStored.trim())) {
+    return cachedStored.trim();
   }
   return DEFAULT_LICENSE_EXPIRY;
 }
@@ -1879,7 +2113,11 @@ async function runCloudBackupSnapshot(
 }
 
 async function deleteCollectionForOwner(colName: string, excludeSuperAdmin = false) {
-  const docs = await listCollectionDocs(colName);
+  const ownerEmail = getOwnerEmail();
+  const q = query(collection(db, colName), where("ownerEmail", "==", ownerEmail));
+  // Always read live from Firestore server during wipes so cached/stale lists never miss documents
+  const snap = await getDocsFromServer(q);
+  const docs = snap.docs.map((d) => ({ ...d.data(), _docId: d.id }) as any);
   const filtered = excludeSuperAdmin
     ? docs.filter((d) => d.role !== "SUPER_ADMIN")
     : docs;
@@ -1891,6 +2129,7 @@ async function deleteCollectionForOwner(colName: string, excludeSuperAdmin = fal
     }
     await safeCommitBatch(batch, colName);
   }
+  invalidateCollectionCache(colName);
 }
 
 export async function apiFetch(
@@ -1901,10 +2140,22 @@ export async function apiFetch(
     return fetch(url, options);
   }
 
+  const parsedUrl = new URL(url, window.location.origin);
+  const pathname = parsedUrl.pathname;
+  const method = (options.method || "GET").toUpperCase();
+
+  // Fail fast with a genuine network error for offline writes (except wipe-database which returns 503 explicitly)
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.onLine === false &&
+    method !== "GET" &&
+    pathname !== "/api/system/wipe-database" &&
+    pathname !== "/api/login"
+  ) {
+    throw new TypeError("Offline: network unavailable");
+  }
+
   try {
-    const parsedUrl = new URL(url, window.location.origin);
-    const pathname = parsedUrl.pathname;
-    const method = (options.method || "GET").toUpperCase();
     const body =
       typeof options.body === "string" && options.body.trim().length > 0
         ? JSON.parse(options.body)
@@ -1917,7 +2168,13 @@ export async function apiFetch(
 
     // 2. LICENSE
     if (pathname === "/api/license" && method === "GET") {
-      const expiryDate = await getLicenseExpiryFromFirestore();
+      const expiryDate = await getLicenseExpiryFromFirestore({
+        forceFresh: true,
+        allowFallback: false,
+      });
+      if (!expiryDate) {
+        return jsonResponse({ error: "License check unavailable offline" }, 503);
+      }
       return jsonResponse(computeLicenseMeta(expiryDate));
     }
 
@@ -1949,7 +2206,9 @@ export async function apiFetch(
     // 3. AUTH / ME / LOGIN / SYNC-LOGIN-DATA
     if (pathname === "/api/me" && method === "GET") {
       const op = await resolveCurrentOperator();
-      const expiryDate = await getLicenseExpiryFromFirestore();
+      const expiryDate =
+        (await getLicenseExpiryFromFirestore({ allowFallback: true })) ||
+        DEFAULT_LICENSE_EXPIRY;
       const licMeta = computeLicenseMeta(expiryDate);
       if (licMeta.expired && op.role !== "SUPER_ADMIN") {
         return jsonResponse(
@@ -2078,7 +2337,11 @@ export async function apiFetch(
         }
       }
 
-      const expiryDate = await getLicenseExpiryFromFirestore();
+      const expiryDate =
+        (await getLicenseExpiryFromFirestore({
+          forceFresh: true,
+          allowFallback: true,
+        })) || DEFAULT_LICENSE_EXPIRY;
       const licMeta = computeLicenseMeta(expiryDate);
       if (licMeta.expired && matched.role !== "SUPER_ADMIN") {
         return jsonResponse(
@@ -2942,6 +3205,8 @@ export async function apiFetch(
         cogs: number;
       }> = [];
 
+      const isOfflineSync = Boolean(body.isOfflineSync);
+
       let computedMinSubtotal = 0;
       for (const item of items) {
         const itemIdNum = parseInt(String(item.id), 10);
@@ -2960,12 +3225,41 @@ export async function apiFetch(
         }
         const dbItem = invById.get(itemIdNum);
         if (!dbItem) {
+          if (isOfflineSync) {
+            // Preserve already-completed offline sales even if the item was later edited/removed
+            const fallbackUnit = Math.max(
+              0,
+              parseFloat(String(item.unitPrice ?? item.sellingPrice ?? item.price ?? 0)) || 0,
+            );
+            const fallbackCogs = Math.max(
+              0,
+              parseFloat(String(item.costPrice ?? item.cogs ?? 0)) || 0,
+            );
+            computedMinSubtotal += fallbackUnit * reqQty;
+            verifiedItems.push({
+              raw: item,
+              dbItem: {
+                id: itemIdNum,
+                name: String(item.name || "Archived Item"),
+                category: String(item.category || "MEAL"),
+                currentStock: "0",
+                _archived: true,
+              },
+              qty: reqQty,
+              unitPrice: fallbackUnit,
+              cogs: fallbackCogs,
+            });
+            continue;
+          }
           return jsonResponse(
             { error: "One or more items were not found in inventory" },
             400,
           );
         }
-        if (dbItem.category === "DRINK" || dbItem.category === "SNACK") {
+        if (
+          !isOfflineSync &&
+          (dbItem.category === "DRINK" || dbItem.category === "SNACK")
+        ) {
           const avail = parseFloat(dbItem.currentStock || "0");
           if (avail < reqQty) {
             return jsonResponse(
@@ -3086,7 +3380,10 @@ export async function apiFetch(
         batch.set(doc(db, "pos_transaction_items", String(txItemId)), txItemPayload);
         createdTxItems.push({ id: txItemId, payload: txItemPayload });
 
-        if (itemCategory === "DRINK" || itemCategory === "SNACK") {
+        if (
+          !v.dbItem._archived &&
+          (itemCategory === "DRINK" || itemCategory === "SNACK")
+        ) {
           const curStock = parseFloat(v.dbItem.currentStock || "0");
           const nextStock = Math.max(0, curStock - v.qty);
           batch.update(doc(db, "inventory_items", String(v.dbItem.id)), {
@@ -4383,6 +4680,16 @@ export async function apiFetch(
     }
 
     if (pathname === "/api/system/wipe-database" && method === "POST") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          {
+            error:
+              "Database wipe requires an active internet connection. Connect online and try again.",
+          },
+          503,
+        );
+      }
+
       const op = requireStaffAuth();
       if (op.role !== "SUPER_ADMIN") {
         return jsonResponse(
@@ -4403,7 +4710,21 @@ export async function apiFetch(
           400,
         );
       }
-      const staffList = await listCollectionDocs("staff_accounts");
+
+      // Live server probe: guarantee Super Admin is genuinely online before wiping
+      try {
+        await getDocFromServer(doc(db, "app_settings", "license_expiry_date"));
+      } catch {
+        return jsonResponse(
+          {
+            error:
+              "Unable to reach the cloud database server. Super Admin must be online to wipe the database.",
+          },
+          503,
+        );
+      }
+
+      const staffList = await listCollectionDocs("staff_accounts", { forceFresh: true });
       const superAdmin = staffList.find((u) => u.role === "SUPER_ADMIN");
       if (superAdmin) {
         const paddedPwd =
@@ -4440,6 +4761,7 @@ export async function apiFetch(
         "stock_movements",
         "expenses",
         "balance_sheet_entries",
+        "till_shifts",
         "device_sync_status",
         "activity_logs",
         "inventory_items",
@@ -4449,6 +4771,13 @@ export async function apiFetch(
       }
       await deleteCollectionForOwner("staff_accounts", true);
 
+      const wipeTimestamp = Date.now();
+      // Persist wipe & anti-reseed markers so wiped items NEVER come back on reload or from other devices
+      await upsertSetting("system_initialized", "true");
+      await upsertSetting("skip_default_seed", reseedDefaults === true ? "false" : "true");
+      await upsertSetting("db_wiped_at", String(wipeTimestamp));
+      safeStorage.setItem("last_seen_db_wiped_at", String(wipeTimestamp));
+
       await writeActivityLog(
         op.id,
         op.name,
@@ -4456,15 +4785,21 @@ export async function apiFetch(
         `Full database wipe executed (${reseedDefaults ? "with starter re-seed" : "clean empty slate"}). Pre-wipe backup #${safetyBackupId ?? "N/A"}.`,
       );
 
-      seededForOwner = null;
       invalidateCollectionCache();
       if (reseedDefaults === true) {
+        seededForOwner = null;
         await seedDefaultDataInFirestore(true);
+      } else {
+        seededForOwner = getOwnerEmail();
       }
+
+      // Immediately refresh synced_users with the exact post-wipe staff list (Super Admin preserved)
+      await syncAllStaffForOfflineLogin({ replaceExisting: true }).catch(() => {});
 
       return jsonResponse({
         success: true,
         safetyBackupId,
+        wipeTimestamp,
         reseeded: Boolean(reseedDefaults),
         message: reseedDefaults
           ? "Database wiped and restarted with clean starter menu and staff accounts."

@@ -286,10 +286,11 @@ export function evaluateOfflineLicense(
       } else if (idbSnapshot.verifiedAtMs > snap.verifiedAtMs) {
         snap = idbSnapshot;
       } else if (
+        idbSnapshot.verifiedAtMs >= snap.verifiedAtMs &&
         idbSnapshot.expiryDate !== snap.expiryDate &&
         idbSnapshot.expiryDate < snap.expiryDate
       ) {
-        // Cross-store mismatch: take the stricter expiry
+        // Cross-store mismatch with same/newer timestamp: take the stricter expiry
         snap = idbSnapshot;
       }
     }

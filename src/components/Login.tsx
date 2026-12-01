@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { signInWithEmailAndPassword, signOut } from "firebase/auth";
-import { useAuth } from "./AuthContext";
-import { apiFetch } from "../lib/firestoreApi";
+import { useAuth, setPendingOnlineUpgradeCredentials } from "./AuthContext";
+import { apiFetch, upsertSyncedUserForOfflineLogin } from "../lib/firestoreApi";
 import { auth } from "../lib/firebase";
 import {
   Loader2,
@@ -23,6 +23,7 @@ import {
 } from "../lib/licenseStatus";
 import {
   getCacheItem,
+  setCacheItem,
   getLicenseSnapshotFromIDB,
 } from "../lib/offlineSync";
 
@@ -64,44 +65,80 @@ export default function Login() {
 
     const tryOfflineLogin = async (): Promise<boolean> => {
       try {
-        let syncedUsers: any[] = [];
+        const mergedMap = new Map<string, any>();
+        const addUsers = (list: any) => {
+          if (!Array.isArray(list)) return;
+          for (const u of list) {
+            if (!u) continue;
+            const k = String(u.email || u.username || u.id || "").trim().toLowerCase();
+            if (!k) continue;
+            const prev = mergedMap.get(k);
+            // Prefer entry that has a valid passwordHash
+            if (!prev || (!prev.passwordHash && u.passwordHash)) {
+              mergedMap.set(k, u);
+            } else if (u.passwordHash) {
+              mergedMap.set(k, u);
+            }
+          }
+        };
+
+        const idbUsers = await getCacheItem<any[]>("synced_users").catch(() => null);
+        addUsers(idbUsers);
+
         const syncedData = safeStorage.getItem("synced_users");
         if (syncedData) {
           try {
-            syncedUsers = JSON.parse(syncedData);
+            addUsers(JSON.parse(syncedData));
           } catch {
             // ignore parse failure
           }
         }
-        if (!Array.isArray(syncedUsers) || syncedUsers.length === 0) {
-          const idbUsers = await getCacheItem<any[]>("synced_users");
-          if (Array.isArray(idbUsers)) {
-            syncedUsers = idbUsers;
-          }
-        }
+
+        const syncedUsers = Array.from(mergedMap.values());
 
         // Anti-tamper & clock-rollback verified offline license evaluation
         const idbSnap = await getLicenseSnapshotFromIDB().catch(() => null);
         const evaluatedLicense = evaluateOfflineLicense(licenseExpiry, idbSnap);
 
-        if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
-          const matchedUser = syncedUsers.find(
-            (u: any) =>
-              (u.username || "").toLowerCase() === userPart ||
-              (u.email || "").toLowerCase().split("@")[0] === userPart ||
-              (u.name || "").toLowerCase().replace(/\s+/g, "") === userPart,
-          );
+        if (syncedUsers.length > 0) {
+          const matchedUser = syncedUsers.find((u: any) => {
+            const uName = String(u.username || "").trim().toLowerCase();
+            const uEmail = String(u.email || "").trim().toLowerCase();
+            const uEmailPrefix = uEmail.split("@")[0];
+            const uFullName = String(u.name || "").trim().toLowerCase().replace(/\s+/g, "");
+            return (
+              (uEmail && uEmail === cleanUser) ||
+              (uName && uName === userPart) ||
+              (uEmailPrefix && uEmailPrefix === userPart) ||
+              (uFullName && uFullName === userPart)
+            );
+          });
 
           if (matchedUser && matchedUser.passwordHash) {
+            const trimmedPwd = password.trim();
             const pwdMatch =
               bcrypt.compareSync(password, matchedUser.passwordHash) ||
-              bcrypt.compareSync(fbPassword, matchedUser.passwordHash);
+              (trimmedPwd !== password &&
+                bcrypt.compareSync(trimmedPwd, matchedUser.passwordHash)) ||
+              (fbPassword !== password &&
+                bcrypt.compareSync(fbPassword, matchedUser.passwordHash));
             if (pwdMatch) {
               if (evaluatedLicense.expired && matchedUser.role !== "SUPER_ADMIN") {
                 setShowLicenseExpiredModal(true);
                 setStatus(null);
                 return true;
               }
+              // Keep verified credentials in volatile RAM only so offline session auto-upgrades & syncs when online returns
+              const upgradeEmail =
+                matchedUser.email ||
+                (cleanUser.includes("@")
+                  ? cleanUser
+                  : `${userPart}@mufasatakeaways.local`);
+              setPendingOnlineUpgradeCredentials({
+                email: upgradeEmail,
+                password: fbPassword,
+                user: matchedUser,
+              });
               const dummyToken = `offline-token-${matchedUser.id}-${Date.now()}`;
               loginState(
                 dummyToken,
@@ -195,6 +232,19 @@ export default function Login() {
 
       if (res.ok) {
         const data = await res.json();
+        // Immediately cache verified user credentials in both localStorage and IndexedDB for guaranteed offline login
+        try {
+          const updatedSyncedUsers = upsertSyncedUserForOfflineLogin(
+            data.user || { username: userPart, email: auth.currentUser?.email || "" },
+            password,
+          );
+          if (updatedSyncedUsers.length > 0) {
+            setCacheItem("synced_users", updatedSyncedUsers).catch(() => {});
+          }
+        } catch {
+          // ignore local cache write errors
+        }
+        setPendingOnlineUpgradeCredentials(null);
         loginState(
           data.token,
           data.user,

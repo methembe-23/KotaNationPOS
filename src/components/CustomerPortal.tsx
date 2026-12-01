@@ -4,7 +4,7 @@ import {
   CheckCircle2,
   ChefHat,
   MessageSquarePlus,
-  ArrowLeft,
+  X,
   AlertCircle,
 } from "lucide-react";
 import { computeFeedbackAverage } from "./FeedbackManager";
@@ -86,6 +86,25 @@ export default function CustomerPortal({
   const [submitting, setSubmitting] = useState(false);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isClosed, setIsClosed] = useState(false);
+
+  const isStandaloneQrPortal =
+    typeof window !== "undefined" &&
+    (new URLSearchParams(window.location.search).has("portal") ||
+      new URLSearchParams(window.location.search).has("ticket"));
+
+  const handleCloseFeedback = () => {
+    if (onClosePortal && !isStandaloneQrPortal) {
+      onClosePortal();
+      return;
+    }
+    setIsClosed(true);
+    try {
+      window.close();
+    } catch {
+      // Browser blocked programmatic tab close; closed confirmation state handles it cleanly
+    }
+  };
 
   const calculatedAverage = Number(
     ((foodQualityRating + serviceSpeedRating) / 2).toFixed(1),
@@ -188,6 +207,26 @@ export default function CustomerPortal({
     );
   };
 
+  if (isClosed) {
+    return (
+      <div className="min-h-screen bg-[#0B0B0C] text-white font-sans flex items-center justify-center p-4">
+        <div className="max-w-sm w-full bg-[#121214] border border-zinc-800 rounded-2xl p-6 text-center space-y-4 shadow-xl">
+          <img
+            src="/KOTA.png"
+            alt="Kota Nation Logo"
+            className="w-16 h-16 rounded-2xl object-contain bg-[#0B0B0C] border border-red-500/40 shadow-md mx-auto"
+          />
+          <div>
+            <h2 className="text-lg font-black text-white">Thank You!</h2>
+            <p className="text-xs text-zinc-400 mt-1">
+              You may now close this window.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#0B0B0C] text-white font-sans flex flex-col">
       {/* Top Bar with KOTA.png as System Logo */}
@@ -214,16 +253,14 @@ export default function CustomerPortal({
             </div>
           </div>
 
-          {onClosePortal && (
-            <button
-              type="button"
-              onClick={onClosePortal}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-extrabold text-zinc-200 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5 text-orange-400" />
-              <span>Back to POS</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleCloseFeedback}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-extrabold text-zinc-200 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5 text-orange-400" />
+            <span>Close</span>
+          </button>
         </div>
       </header>
 
