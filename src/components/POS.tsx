@@ -31,7 +31,8 @@ import { useAuth } from "./AuthContext";
 import { useCurrency } from "../App";
 import { safeStorage } from "../lib/safeStorage";
 import { bluetoothPrinter, type PairedPrinterInfo } from "../lib/bluetoothPrinter";
-import { print58mmThermalSlip } from "../lib/receiptPrint58mm";
+import { print58mmThermalSlip, preloadReceiptLogo } from "../lib/receiptPrint58mm";
+import { warmPosCheckoutCaches } from "../lib/firestoreApi";
 import {
   queueOfflineSale,
   queueOfflineMutation,
@@ -480,6 +481,8 @@ export default function POS({
   };
 
   useEffect(() => {
+    void preloadReceiptLogo();
+    void warmPosCheckoutCaches();
     fetchInventory();
     fetchSettings();
     fetchTodayTillShift();
@@ -662,7 +665,20 @@ export default function POS({
   };
 
   const fetchRecentSales = async () => {
-    setLoadingHistory(true);
+    let hydratedFromCache = false;
+    try {
+      const cachedSales = await getCacheItem<any[]>("pos_sales");
+      if (Array.isArray(cachedSales) && cachedSales.length > 0) {
+        setRecentSales(cachedSales);
+        setLoadingHistory(false);
+        hydratedFromCache = true;
+      }
+    } catch {
+      // ignore IDB read error
+    }
+    if (!hydratedFromCache) {
+      setLoadingHistory(true);
+    }
     try {
       const res = await fetchWithAuth("/api/pos/sales");
       if (res.ok) {
@@ -673,13 +689,15 @@ export default function POS({
         return;
       }
     } catch {
-      // Offline — load from local cache
+      // Offline — fall back to cached data
     }
-    const cachedSales = await getCacheItem<any[]>("pos_sales");
-    if (Array.isArray(cachedSales)) {
-      setRecentSales(cachedSales);
-    } else {
-      showToast("No cached order history available offline", "error");
+    if (!hydratedFromCache) {
+      const cachedSales = await getCacheItem<any[]>("pos_sales");
+      if (Array.isArray(cachedSales)) {
+        setRecentSales(cachedSales);
+      } else {
+        showToast("No cached order history available offline", "error");
+      }
     }
     setLoadingHistory(false);
   };
@@ -841,10 +859,8 @@ export default function POS({
       setItems(nextItems);
       safeStorage.setItem("pos_inventory_cache", JSON.stringify(nextItems));
       setCacheItem("inventory", nextItems).catch(() => {});
-      if (hasStockDecrement) {
-        fetchInventory();
-      }
 
+      const nowIso = new Date().toISOString();
       const ticket: CompletedTicket = {
         id: data.transactionId,
         ticketNumber: data.ticketNumber || `#ORD-${1000 + Number(data.transactionId || 1)}`,
@@ -861,7 +877,7 @@ export default function POS({
         tenderedEntered: hasTenderedInput,
         cashierName: user?.username || "CASHIER",
         cookingNotes: orderNotes.trim(),
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
         items: payloadItems,
       };
 
@@ -880,16 +896,59 @@ export default function POS({
       } else {
         showToast(`Order ${ticket.ticketNumber} sent to Kitchen!`, "success");
       }
-      // Refresh & persist today's End of Day summary and live till metrics
-      fetchTodayTillShift();
-      fetchWithAuth(`/api/eod/summary?date=${encodeURIComponent(getLocalDateString())}`)
-        .then(async (r) => {
-          if (r.ok) {
-            const eod: DailyEodSummary = await r.json();
-            await saveDailyEodSummaryToCache(eod);
-          }
+
+      // Immediately update local recent sales cache so opening Orders / Reprint is instant
+      const saleHistoryEntry = {
+        id: ticket.id,
+        ticketNumber: ticket.ticketNumber,
+        orderType: ticket.orderType,
+        timestamp: nowIso,
+        date: nowIso,
+        cashierName: ticket.cashierName,
+        paymentMethod: ticket.paymentMethod,
+        cookingNotes: ticket.cookingNotes,
+        subtotalAmount: ticket.subtotalAmount,
+        taxAmount: ticket.taxAmount,
+        totalAmount: ticket.totalAmount,
+        amountPaid: Number(exactTenderedUSD.toFixed(2)),
+        changeAmount: Number(exactChangeUSD.toFixed(2)),
+        items: payloadItems.map((pi) => ({
+          id: pi.id,
+          itemId: pi.id,
+          name: pi.name,
+          itemName: pi.name,
+          category: pi.category,
+          itemCategory: pi.category,
+          quantity: pi.quantity,
+          unitPrice: pi.unitPrice,
+          totalCost: pi.totalCost,
+        })),
+      };
+      setRecentSales((prev) =>
+        prev.length > 0 ? [saleHistoryEntry, ...prev.slice(0, 99)] : prev,
+      );
+      getCacheItem<any[]>("pos_sales")
+        .then((cached) => {
+          const base = Array.isArray(cached) ? cached : [];
+          return setCacheItem("pos_sales", [saleHistoryEntry, ...base.slice(0, 99)]);
         })
         .catch(() => {});
+
+      // Defer background till & EOD summary refreshes slightly so receipt rendering & printing stay smooth
+      setTimeout(() => {
+        if (hasStockDecrement) {
+          void fetchInventory();
+        }
+        void fetchTodayTillShift();
+        fetchWithAuth(`/api/eod/summary?date=${encodeURIComponent(getLocalDateString())}`)
+          .then(async (r) => {
+            if (r.ok) {
+              const eod: DailyEodSummary = await r.json();
+              await saveDailyEodSummaryToCache(eod);
+            }
+          })
+          .catch(() => {});
+      }, 250);
     } catch {
       // Enforce anti-tamper offline license check before allowing offline checkout
       const evaluatedLic = evaluateOfflineLicense();
@@ -1200,6 +1259,14 @@ export default function POS({
     return { mealCount: meal, drinkCount: drink, snackCount: snack };
   }, [items]);
 
+  const cartQtyByItemId = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const c of cart) {
+      map.set(c.item.id, (map.get(c.item.id) || 0) + c.quantity);
+    }
+    return map;
+  }, [cart]);
+
   return (
     <div className="h-full min-h-0 flex flex-col gap-2.5 overflow-hidden">
       {toastMsg && (
@@ -1452,9 +1519,7 @@ export default function POS({
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 lg:gap-2.5">
               {filteredItems.map((item) => {
                 const isMeal = item.category === "MEAL";
-                const inCartQty = cart
-                  .filter((c) => c.item.id === item.id)
-                  .reduce((sum, c) => sum + c.quantity, 0);
+                const inCartQty = cartQtyByItemId.get(item.id) || 0;
                 const remainingStock = Math.max(0, Number((item.currentStock - inCartQty).toFixed(2)));
                 const isOutOfStock = !isMeal && item.currentStock <= 0;
                 const isLowStock = !isMeal && !isOutOfStock && remainingStock <= item.minStockLevel;

@@ -161,9 +161,35 @@ export default function Settings({
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
     const onPendingChanged = () => refreshPendingCount();
-    const onDataSynced = () => {
+    const onDataSynced = (evt: Event) => {
       refreshPendingCount();
       setLastSyncedAt(safeStorage.getItem("mufasa_last_synced_at"));
+      const detail = evt instanceof CustomEvent ? evt.detail : null;
+      if (detail && Array.isArray(detail.refreshedCaches) && detail.refreshedCaches.includes("settings")) {
+        const storedStoreName = safeStorage.getItem("store_name");
+        if (storedStoreName) setStoreName(storedStoreName);
+        const storedTagline = safeStorage.getItem("store_tagline");
+        if (storedTagline) setStoreTagline(storedTagline);
+        const storedFooter = safeStorage.getItem("receipt_footer");
+        if (storedFooter) setReceiptFooter(storedFooter);
+        const storedRate = safeStorage.getItem("zar_rate");
+        if (storedRate) {
+          const parsed = parseFloat(storedRate);
+          if (!isNaN(parsed) && parsed > 0) {
+            setZarRate(parsed);
+            setRateInput(String(parsed));
+          }
+        }
+        const storedCard = safeStorage.getItem("card_surcharge_percent");
+        if (storedCard !== null) setCardSurchargeInput(storedCard);
+        const storedEco = safeStorage.getItem("ecocash_surcharge_percent");
+        if (storedEco !== null) setEcocashSurchargeInput(storedEco);
+        setQuickPrintEnabled(safeStorage.getItem("quick_print_enabled") === "true");
+        setTaxEnabled(safeStorage.getItem("tax_enabled") === "true");
+        const storedTax = safeStorage.getItem("tax_rate");
+        if (storedTax !== null) setTaxRateInput(storedTax);
+        return;
+      }
       loadServerSettings();
     };
     window.addEventListener("online", onOnline);

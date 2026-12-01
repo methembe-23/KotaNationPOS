@@ -25,6 +25,8 @@ export function buildCustomerPortalUrl(ticketNumber: string, transactionId?: num
   return `${origin}/?${params.toString()}`;
 }
 
+const qrDataUrlCache = new Map<string, ReceiptQrCodePayload>();
+
 /**
  * Generates a high-contrast monochrome QR code PNG Data URL for 58mm POS receipt printing.
  */
@@ -33,6 +35,11 @@ export async function generateReceiptQrDataUrl(
   transactionId?: number
 ): Promise<ReceiptQrCodePayload> {
   const portalUrl = buildCustomerPortalUrl(ticketNumber, transactionId);
+  const cached = qrDataUrlCache.get(portalUrl);
+  if (cached) {
+    return cached;
+  }
+
   const dataUrl = await QRCode.toDataURL(portalUrl, {
     errorCorrectionLevel: "M",
     margin: 1,
@@ -43,12 +50,18 @@ export async function generateReceiptQrDataUrl(
     },
   });
 
-  return {
+  const payload: ReceiptQrCodePayload = {
     ticketNumber,
     transactionId,
     portalUrl,
     dataUrl,
   };
+  if (qrDataUrlCache.size >= 100) {
+    const oldestKey = qrDataUrlCache.keys().next().value;
+    if (oldestKey) qrDataUrlCache.delete(oldestKey);
+  }
+  qrDataUrlCache.set(portalUrl, payload);
+  return payload;
 }
 
 /**

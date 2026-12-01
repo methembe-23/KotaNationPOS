@@ -33,6 +33,49 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+let cachedReceiptLogoDataUrl: string | null = null;
+let logoPreloadPromise: Promise<string | null> | null = null;
+
+/**
+ * Preloads /NATION.png once and caches a crisp 280px-wide PNG Data URL for instant 58mm receipt printing.
+ */
+export function preloadReceiptLogo(): Promise<string | null> {
+  if (cachedReceiptLogoDataUrl) return Promise.resolve(cachedReceiptLogoDataUrl);
+  if (logoPreloadPromise) return logoPreloadPromise;
+  if (typeof window === "undefined" || typeof Image === "undefined") {
+    return Promise.resolve(null);
+  }
+
+  logoPreloadPromise = new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const targetWidth = Math.min(280, img.naturalWidth || 280);
+        const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 1;
+        const targetHeight = Math.max(1, Math.round(targetWidth * ratio));
+        const canvas = document.createElement("canvas");
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+          cachedReceiptLogoDataUrl = canvas.toDataURL("image/png");
+          resolve(cachedReceiptLogoDataUrl);
+          return;
+        }
+      } catch {
+        // Fallback to raw URL
+      }
+      resolve(null);
+    };
+    img.onerror = () => resolve(null);
+    img.src = `${window.location.origin}/NATION.png`;
+  });
+
+  return logoPreloadPromise;
+}
+
 /**
  * Prints a strict 58mm thermal receipt or kitchen prep slip using an isolated hidden iframe
  * with explicit `@page { size: 58mm auto; margin: 0; }` so browsers and thermal drivers output
@@ -58,7 +101,10 @@ export function print58mmThermalSlip(payload: Thermal58mmReceiptPayload): void {
           )
           .join("");
 
-  const logoSrc = `${window.location.origin}/NATION.png`;
+  const logoSrc = cachedReceiptLogoDataUrl || `${window.location.origin}/NATION.png`;
+  if (!cachedReceiptLogoDataUrl) {
+    void preloadReceiptLogo();
+  }
   const footerMsg = payload.receiptFooter || "Thank you for visiting Kota Nation!";
 
   const totalsHtml = isKitchen
@@ -327,14 +373,14 @@ export function print58mmThermalSlip(payload: Thermal58mmReceiptPayload): void {
   // Wait briefly for /NATION.png and QR image inside the iframe to load before printing
   const imgs = Array.from(doc.images || []);
   if (imgs.length === 0) {
-    setTimeout(triggerPrint, 120);
+    setTimeout(triggerPrint, 20);
   } else {
     let loaded = 0;
     let printed = false;
     const done = () => {
       if (printed) return;
       printed = true;
-      setTimeout(triggerPrint, 80);
+      setTimeout(triggerPrint, 20);
     };
     const onImgReady = () => {
       loaded += 1;
@@ -348,6 +394,6 @@ export function print58mmThermalSlip(payload: Thermal58mmReceiptPayload): void {
         img.addEventListener("error", onImgReady, { once: true });
       }
     });
-    setTimeout(done, 1200);
+    setTimeout(done, 450);
   }
 }

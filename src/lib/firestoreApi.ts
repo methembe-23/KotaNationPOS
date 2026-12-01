@@ -34,40 +34,119 @@ import {
 import { safeStorage } from "./safeStorage";
 
 const COLLECTION_TTL_MS: Record<string, number> = {
-  inventory_items: 20_000,
-  app_settings: 20_000,
-  staff_accounts: 20_000,
-  activity_logs: 15_000,
-  cloud_backups: 15_000,
-  device_sync_status: 15_000,
-  pos_transactions: 6_000,
-  pos_transaction_items: 6_000,
-  stock_movements: 6_000,
-  expenses: 6_000,
-  till_shifts: 6_000,
-  customer_feedback: 6_000,
-  balance_sheet_entries: 6_000,
+  inventory_items: 60_000,
+  app_settings: 60_000,
+  staff_accounts: 60_000,
+  activity_logs: 30_000,
+  cloud_backups: 30_000,
+  device_sync_status: 30_000,
+  pos_transactions: 25_000,
+  pos_transaction_items: 25_000,
+  stock_movements: 25_000,
+  expenses: 25_000,
+  till_shifts: 25_000,
+  customer_feedback: 25_000,
+  balance_sheet_entries: 25_000,
 };
 
-const collectionListCache = new Map<string, { data: any[]; expiresAt: number }>();
+const COLLECTION_STALE_MS = 5 * 60_000;
+
+const collectionListCache = new Map<
+  string,
+  { data: any[]; expiresAt: number; staleUntil: number }
+>();
 const inflightListCache = new Map<string, Promise<any[]>>();
+const tillShiftDocCache = new Map<string, { data: any | null; expiresAt: number }>();
 let licenseCache: { uid: string; value: string; expiresAt: number } | null = null;
+let posTxCounterCache: { uid: string; value: number } | null = null;
+let lastFastUniqueIntId = 0;
+
+function generateFastUniqueIntId(): number {
+  const base = Date.now() * 100;
+  lastFastUniqueIntId = base > lastFastUniqueIntId ? base : lastFastUniqueIntId + 1;
+  return lastFastUniqueIntId;
+}
+
+function getCollectionCacheKey(colName: string): string {
+  const ownerEmail = getOwnerEmail();
+  const uid = auth.currentUser?.uid || "anon";
+  return `${uid}::${ownerEmail}::${colName}`;
+}
 
 function collectionFromPath(path: string): string {
   return path.split("/")[0] || "";
+}
+
+function upsertCacheDoc(colName: string, docId: string, docData: Record<string, any>) {
+  const key = getCollectionCacheKey(colName);
+  const existing = collectionListCache.get(key);
+  if (!existing) return;
+  const ttl = COLLECTION_TTL_MS[colName] ?? 25_000;
+  const now = Date.now();
+  const normalized = { ...docData, _docId: String(docId) };
+  const idx = existing.data.findIndex((d) => String(d._docId ?? d.id) === String(docId));
+  const nextData = [...existing.data];
+  if (idx >= 0) {
+    nextData[idx] = normalized;
+  } else {
+    nextData.push(normalized);
+  }
+  collectionListCache.set(key, {
+    data: nextData,
+    expiresAt: now + ttl,
+    staleUntil: now + COLLECTION_STALE_MS,
+  });
+}
+
+function patchCacheDoc(colName: string, docId: string, partial: Record<string, any>) {
+  const key = getCollectionCacheKey(colName);
+  const existing = collectionListCache.get(key);
+  if (!existing) return;
+  const ttl = COLLECTION_TTL_MS[colName] ?? 25_000;
+  const now = Date.now();
+  const idx = existing.data.findIndex((d) => String(d._docId ?? d.id) === String(docId));
+  if (idx < 0) return;
+  const nextData = [...existing.data];
+  nextData[idx] = { ...nextData[idx], ...partial };
+  collectionListCache.set(key, {
+    data: nextData,
+    expiresAt: now + ttl,
+    staleUntil: now + COLLECTION_STALE_MS,
+  });
+}
+
+function removeCacheDoc(colName: string, docId: string) {
+  const key = getCollectionCacheKey(colName);
+  const existing = collectionListCache.get(key);
+  if (!existing) return;
+  const ttl = COLLECTION_TTL_MS[colName] ?? 25_000;
+  const now = Date.now();
+  const nextData = existing.data.filter(
+    (d) => String(d._docId ?? d.id) !== String(docId),
+  );
+  collectionListCache.set(key, {
+    data: nextData,
+    expiresAt: now + ttl,
+    staleUntil: now + COLLECTION_STALE_MS,
+  });
 }
 
 function invalidateCollectionCache(...colNames: string[]) {
   if (colNames.length === 0) {
     collectionListCache.clear();
     inflightListCache.clear();
+    tillShiftDocCache.clear();
     licenseCache = null;
+    posTxCounterCache = null;
     return;
   }
   for (const colName of colNames) {
     if (!colName) continue;
     if (colName === "app_settings") {
       licenseCache = null;
+    }
+    if (colName === "till_shifts") {
+      tillShiftDocCache.clear();
     }
     for (const key of Array.from(collectionListCache.keys())) {
       if (key.endsWith(`::${colName}`)) collectionListCache.delete(key);
@@ -86,37 +165,60 @@ async function safeGetDoc(ref: DocumentReference<DocumentData>) {
   }
 }
 
-async function safeSetDoc(ref: DocumentReference<DocumentData>, data: DocumentData) {
+async function safeSetDoc(
+  ref: DocumentReference<DocumentData>,
+  data: DocumentData,
+  opts?: { skipInvalidate?: boolean },
+) {
   try {
     await setDoc(ref, data);
-    invalidateCollectionCache(collectionFromPath(ref.path));
+    if (!opts?.skipInvalidate) {
+      invalidateCollectionCache(collectionFromPath(ref.path));
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, ref.path);
   }
 }
 
-async function safeUpdateDoc(ref: DocumentReference<DocumentData>, data: DocumentData) {
+async function safeUpdateDoc(
+  ref: DocumentReference<DocumentData>,
+  data: DocumentData,
+  opts?: { skipInvalidate?: boolean },
+) {
   try {
     await updateDoc(ref, data);
-    invalidateCollectionCache(collectionFromPath(ref.path));
+    if (!opts?.skipInvalidate) {
+      invalidateCollectionCache(collectionFromPath(ref.path));
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, ref.path);
   }
 }
 
-async function safeDeleteDoc(ref: DocumentReference<DocumentData>) {
+async function safeDeleteDoc(
+  ref: DocumentReference<DocumentData>,
+  opts?: { skipInvalidate?: boolean },
+) {
   try {
     await deleteDoc(ref);
-    invalidateCollectionCache(collectionFromPath(ref.path));
+    if (!opts?.skipInvalidate) {
+      invalidateCollectionCache(collectionFromPath(ref.path));
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, ref.path);
   }
 }
 
-async function safeCommitBatch(batch: WriteBatch, path: string) {
+async function safeCommitBatch(
+  batch: WriteBatch,
+  path: string,
+  opts?: { skipInvalidate?: boolean },
+) {
   try {
     await batch.commit();
-    invalidateCollectionCache(collectionFromPath(path));
+    if (!opts?.skipInvalidate) {
+      invalidateCollectionCache(collectionFromPath(path));
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -317,27 +419,100 @@ async function reserveIdBlock(counterName: string, count: number): Promise<numbe
 async function setCounterValue(counterName: string, value: number): Promise<void> {
   const ownerEmail = getOwnerEmail();
   const ref = doc(db, "counters", counterName);
+  const safeVal = Math.max(0, Math.floor(value));
   try {
     await setDoc(ref, {
-      value: Math.max(0, Math.floor(value)),
+      value: safeVal,
       ownerEmail,
       updatedAt: serverTimestamp(),
     });
+    if (counterName === "pos_transactions" && auth.currentUser?.uid) {
+      posTxCounterCache = { uid: auth.currentUser.uid, value: safeVal };
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `counters/${counterName}`);
   }
 }
 
-async function listCollectionDocs<T = any>(colName: string): Promise<T[]> {
+async function getNextPosTransactionIdFast(): Promise<number> {
+  const uid = auth.currentUser?.uid || "anon";
+  if (posTxCounterCache && posTxCounterCache.uid === uid) {
+    posTxCounterCache.value += 1;
+    return posTxCounterCache.value;
+  }
+
+  let current = 0;
+  try {
+    const snap = await getDoc(doc(db, "counters", "pos_transactions"));
+    if (snap.exists()) {
+      current = Number(snap.data().value || 0);
+    }
+  } catch {
+    // Fallback to cached pos_transactions max id below
+  }
+
+  const cachedTxEntry = collectionListCache.get(getCollectionCacheKey("pos_transactions"));
+  if (cachedTxEntry && Array.isArray(cachedTxEntry.data)) {
+    for (const row of cachedTxEntry.data) {
+      const idNum = Number(row.id || 0);
+      if (Number.isFinite(idNum) && idNum > current) {
+        current = idNum;
+      }
+    }
+  }
+
+  const next = Math.max(1, Math.floor(current) + 1);
+  posTxCounterCache = { uid, value: next };
+  return next;
+}
+
+export async function warmPosCheckoutCaches(): Promise<void> {
+  if (!auth.currentUser) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  const uid = auth.currentUser.uid;
+  try {
+    await Promise.all([
+      getDoc(doc(db, "counters", "pos_transactions"))
+        .then((snap) => {
+          const val = snap.exists() ? Number(snap.data().value || 0) : 0;
+          if (!posTxCounterCache || posTxCounterCache.uid !== uid) {
+            posTxCounterCache = { uid, value: val };
+          } else if (val > posTxCounterCache.value) {
+            posTxCounterCache.value = val;
+          }
+        })
+        .catch(() => {}),
+      listCollectionDocs("inventory_items").catch(() => []),
+      listCollectionDocs("pos_transactions").catch(() => []),
+      listCollectionDocs("pos_transaction_items").catch(() => []),
+    ]);
+  } catch {
+    // Warmup is best-effort
+  }
+}
+
+async function listCollectionDocs<T = any>(
+  colName: string,
+  opts?: { forceFresh?: boolean },
+): Promise<T[]> {
   const ownerEmail = getOwnerEmail();
   const uid = auth.currentUser?.uid || "anon";
   const cacheKey = `${uid}::${ownerEmail}::${colName}`;
-  const ttl = COLLECTION_TTL_MS[colName] ?? 6_000;
+  const ttl = COLLECTION_TTL_MS[colName] ?? 25_000;
   const now = Date.now();
 
   const cached = collectionListCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return [...cached.data] as T[];
+  if (!opts?.forceFresh && cached) {
+    if (cached.expiresAt > now) {
+      return [...cached.data] as T[];
+    }
+    if (cached.staleUntil > now) {
+      // Stale-while-revalidate: return cached data immediately and refresh silently in background
+      if (!inflightListCache.has(cacheKey)) {
+        void listCollectionDocs(colName, { forceFresh: true }).catch(() => {});
+      }
+      return [...cached.data] as T[];
+    }
   }
 
   const inflight = inflightListCache.get(cacheKey);
@@ -354,10 +529,26 @@ async function listCollectionDocs<T = any>(colName: string): Promise<T[]> {
       );
       const snap = await getDocs(q);
       const rows = snap.docs.map((d) => ({ ...d.data(), _docId: d.id }) as T);
+      const fetchedAt = Date.now();
       collectionListCache.set(cacheKey, {
         data: rows,
-        expiresAt: Date.now() + ttl,
+        expiresAt: fetchedAt + ttl,
+        staleUntil: fetchedAt + COLLECTION_STALE_MS,
       });
+      if (colName === "pos_transactions" && uid !== "anon") {
+        let maxId = 0;
+        for (const r of rows as any[]) {
+          const n = Number(r.id || 0);
+          if (Number.isFinite(n) && n > maxId) maxId = n;
+        }
+        if (maxId > 0) {
+          if (!posTxCounterCache || posTxCounterCache.uid !== uid) {
+            posTxCounterCache = { uid, value: maxId };
+          } else if (maxId > posTxCounterCache.value) {
+            posTxCounterCache.value = maxId;
+          }
+        }
+      }
       return rows;
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, colName);
@@ -374,14 +565,23 @@ async function listCollectionDocs<T = any>(colName: string): Promise<T[]> {
 async function upsertSetting(key: string, value: string): Promise<void> {
   const ownerEmail = getOwnerEmail();
   const ref = doc(db, "app_settings", key);
+  const strVal = String(value);
   try {
     await setDoc(ref, {
       key,
-      value: String(value),
+      value: strVal,
       ownerEmail,
       updatedAt: serverTimestamp(),
     });
-    invalidateCollectionCache("app_settings");
+    if (key === "license_expiry_date") {
+      licenseCache = null;
+    }
+    upsertCacheDoc("app_settings", key, {
+      key,
+      value: strVal,
+      ownerEmail,
+      updatedAt: new Date().toISOString(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `app_settings/${key}`);
   }
@@ -394,21 +594,24 @@ async function writeActivityLog(
   details: string,
 ): Promise<void> {
   const ownerEmail = getOwnerEmail();
-  const id = await nextId("activity_logs");
-  try {
-    await setDoc(doc(db, "activity_logs", String(id)), {
-      id,
-      userId,
-      userName: String(userName || "Staff").slice(0, 120),
-      action: String(action).slice(0, 100),
-      details: String(details || "").slice(0, 500),
-      ownerEmail,
-      createdAt: serverTimestamp(),
-    });
-    invalidateCollectionCache("activity_logs");
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `activity_logs/${id}`);
-  }
+  const id = generateFastUniqueIntId();
+  const nowIso = new Date().toISOString();
+  const payload = {
+    id,
+    userId,
+    userName: String(userName || "Staff").slice(0, 120),
+    action: String(action).slice(0, 100),
+    details: String(details || "").slice(0, 500),
+    ownerEmail,
+    createdAt: serverTimestamp(),
+  };
+  upsertCacheDoc("activity_logs", String(id), {
+    ...payload,
+    createdAt: nowIso,
+  });
+  void setDoc(doc(db, "activity_logs", String(id)), payload).catch((err) => {
+    console.warn("Activity log write failed:", err);
+  });
 }
 
 async function provisionSecondaryAuthAccount(
@@ -937,27 +1140,36 @@ async function computeDailyCashMetrics(dateStr: string) {
   }
 
   let tillShift: any = null;
-  try {
-    const shiftSnap = await getDoc(doc(db, "till_shifts", dateStr));
-    if (shiftSnap.exists()) {
-      const d = shiftSnap.data();
-      tillShift = {
-        date: d.date,
-        openingFloat: Math.max(0, Number(d.openingFloat) || 0),
-        openingFloatSetBy: d.openingFloatSetBy || null,
-        openingFloatSetAt: d.openingFloatSetAt || null,
-        closingCount:
-          d.closingCount !== null && d.closingCount !== undefined
-            ? Math.max(0, Number(d.closingCount))
-            : null,
-        closingCountedBy: d.closingCountedBy || null,
-        closingCountedAt: d.closingCountedAt || null,
-        notes: typeof d.notes === "string" ? d.notes : "",
-        updatedAt: toIso(d.updatedAt),
-      };
+  const cachedTill = tillShiftDocCache.get(dateStr);
+  if (cachedTill && cachedTill.expiresAt > Date.now()) {
+    tillShift = cachedTill.data;
+  } else {
+    try {
+      const shiftSnap = await getDoc(doc(db, "till_shifts", dateStr));
+      if (shiftSnap.exists()) {
+        const d = shiftSnap.data();
+        tillShift = {
+          date: d.date,
+          openingFloat: Math.max(0, Number(d.openingFloat) || 0),
+          openingFloatSetBy: d.openingFloatSetBy || null,
+          openingFloatSetAt: d.openingFloatSetAt || null,
+          closingCount:
+            d.closingCount !== null && d.closingCount !== undefined
+              ? Math.max(0, Number(d.closingCount))
+              : null,
+          closingCountedBy: d.closingCountedBy || null,
+          closingCountedAt: d.closingCountedAt || null,
+          notes: typeof d.notes === "string" ? d.notes : "",
+          updatedAt: toIso(d.updatedAt),
+        };
+      }
+      tillShiftDocCache.set(dateStr, {
+        data: tillShift,
+        expiresAt: Date.now() + 60_000,
+      });
+    } catch {
+      tillShift = null;
     }
-  } catch {
-    tillShift = null;
   }
 
   const openingFloat = tillShift ? tillShift.openingFloat : 0;
@@ -1813,7 +2025,10 @@ export async function apiFetch(
       };
       try {
         await setDoc(doc(db, "inventory_items", String(id)), itemData);
-        invalidateCollectionCache("inventory_items");
+        upsertCacheDoc("inventory_items", String(id), {
+          ...itemData,
+          lastUpdated: new Date().toISOString(),
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `inventory_items/${id}`);
       }
@@ -1849,32 +2064,37 @@ export async function apiFetch(
         rawUnitCost !== undefined && parseFloat(rawUnitCost) > 0
           ? String(parseFloat(rawUnitCost))
           : item.cogs;
-
-      await safeUpdateDoc(ref, {
-        currentStock: String(updatedStock),
-        cogs: String(newCogs),
-        supplier: String(body.supplier || item.supplier || ""),
-        lastUpdated: serverTimestamp(),
-      });
-
-      const movId = await nextId("stock_movements");
-      await safeSetDoc(doc(db, "stock_movements", String(movId)), {
+      const nowIso = new Date().toISOString();
+      const ownerEmail = getOwnerEmail();
+      const supplierStr = String(body.supplier || item.supplier || "");
+      const movId = generateFastUniqueIntId();
+      const movRecord = {
         id: movId,
         itemId,
         type: "IN",
         quantity: String(amountNum),
-        date: new Date().toISOString(),
+        date: nowIso,
         reason: `Restock${body.supplier ? ` from ${body.supplier}` : ""}${body.invoiceNumber ? ` (Inv: ${body.invoiceNumber})` : ""}`,
-        ownerEmail: getOwnerEmail(),
+        ownerEmail,
         createdAt: serverTimestamp(),
-      });
+      };
 
+      const batch = writeBatch(db);
+      batch.update(ref, {
+        currentStock: String(updatedStock),
+        cogs: String(newCogs),
+        supplier: supplierStr,
+        lastUpdated: serverTimestamp(),
+      });
+      batch.set(doc(db, "stock_movements", String(movId)), movRecord);
+
+      let createdExp: Record<string, any> | null = null;
       if (body.logAsExpense) {
         const costPerUnit = parseFloat(newCogs || "0");
         const totalExpense = amountNum * costPerUnit;
         if (totalExpense > 0) {
-          const expId = await nextId("expenses");
-          await safeSetDoc(doc(db, "expenses", String(expId)), {
+          const expId = generateFastUniqueIntId();
+          createdExp = {
             id: expId,
             amount: totalExpense.toFixed(2),
             category:
@@ -1884,16 +2104,29 @@ export async function apiFetch(
                   ? "SNACK_RESTOCK"
                   : "RAW_INGREDIENTS",
             description: `Restocked ${amountNum} ${item.unit} of ${item.name}`,
-            supplier: String(body.supplier || item.supplier || ""),
+            supplier: supplierStr,
             invoiceNumber: String(body.invoiceNumber || ""),
             quantityPurchased: String(amountNum),
             unitCost: costPerUnit.toFixed(4),
-            date: new Date().toISOString(),
+            date: nowIso,
             branch: "MAIN",
-            ownerEmail: getOwnerEmail(),
+            ownerEmail,
             createdAt: serverTimestamp(),
-          });
+          };
+          batch.set(doc(db, "expenses", String(expId)), createdExp);
         }
+      }
+
+      await safeCommitBatch(batch, "inventory_items", { skipInvalidate: true });
+      patchCacheDoc("inventory_items", String(itemId), {
+        currentStock: String(updatedStock),
+        cogs: String(newCogs),
+        supplier: supplierStr,
+        lastUpdated: nowIso,
+      });
+      upsertCacheDoc("stock_movements", String(movId), { ...movRecord, createdAt: nowIso });
+      if (createdExp) {
+        upsertCacheDoc("expenses", String(createdExp.id), { ...createdExp, createdAt: nowIso });
       }
 
       await writeActivityLog(
@@ -1929,18 +2162,14 @@ export async function apiFetch(
         0,
         parseFloat(item.currentStock || "0") - qtyNum,
       );
-      await safeUpdateDoc(ref, {
-        currentStock: String(updatedStock),
-        lastUpdated: serverTimestamp(),
-      });
-
-      const movId = await nextId("stock_movements");
-      await safeSetDoc(doc(db, "stock_movements", String(movId)), {
+      const nowIso = new Date().toISOString();
+      const movId = generateFastUniqueIntId();
+      const movRecord = {
         id: movId,
         itemId,
         type: resolvedType === "WASTAGE" ? "WASTAGE" : "USAGE",
         quantity: String(-qtyNum),
-        date: new Date().toISOString(),
+        date: nowIso,
         reason: String(
           body.reason ||
             (resolvedType === "WASTAGE"
@@ -1949,7 +2178,21 @@ export async function apiFetch(
         ).slice(0, 300),
         ownerEmail: getOwnerEmail(),
         createdAt: serverTimestamp(),
+      };
+
+      const batch = writeBatch(db);
+      batch.update(ref, {
+        currentStock: String(updatedStock),
+        lastUpdated: serverTimestamp(),
       });
+      batch.set(doc(db, "stock_movements", String(movId)), movRecord);
+      await safeCommitBatch(batch, "inventory_items", { skipInvalidate: true });
+
+      patchCacheDoc("inventory_items", String(itemId), {
+        currentStock: String(updatedStock),
+        lastUpdated: nowIso,
+      });
+      upsertCacheDoc("stock_movements", String(movId), { ...movRecord, createdAt: nowIso });
 
       await writeActivityLog(
         op.id,
@@ -1975,7 +2218,7 @@ export async function apiFetch(
       const thresholdVal = String(
         body.minStockLevel ?? body.lowStockThreshold ?? body.reorderLevel ?? "0",
       );
-      await safeUpdateDoc(ref, {
+      const updatedFields = {
         name: String(body.name || snap.data().name),
         sku: body.sku && String(body.sku).trim() !== "" ? String(body.sku).trim() : null,
         category: body.category || snap.data().category,
@@ -1993,6 +2236,11 @@ export async function apiFetch(
         supplier: String(body.supplier || ""),
         description: String(body.description || ""),
         lastUpdated: serverTimestamp(),
+      };
+      await safeUpdateDoc(ref, updatedFields, { skipInvalidate: true });
+      patchCacheDoc("inventory_items", itemId, {
+        ...updatedFields,
+        lastUpdated: new Date().toISOString(),
       });
       await writeActivityLog(
         op.id,
@@ -2007,7 +2255,10 @@ export async function apiFetch(
       const op = requireStaffAuth();
       requireAdminRole(op);
       const itemId = parseInt(invIdMatch[1], 10);
-      await safeDeleteDoc(doc(db, "inventory_items", String(itemId)));
+      await safeDeleteDoc(doc(db, "inventory_items", String(itemId)), {
+        skipInvalidate: true,
+      });
+      removeCacheDoc("inventory_items", String(itemId));
       return jsonResponse({ success: true });
     }
 
@@ -2186,7 +2437,8 @@ export async function apiFetch(
           400,
         );
       }
-      const id = await nextId("expenses");
+      const id = generateFastUniqueIntId();
+      const nowIso = new Date().toISOString();
       const record = {
         id,
         amount: numericAmount.toFixed(2),
@@ -2196,13 +2448,16 @@ export async function apiFetch(
         invoiceNumber: String(body.invoiceNumber || "").slice(0, 80),
         quantityPurchased: body.quantityPurchased ? String(body.quantityPurchased) : null,
         unitCost: body.unitCost ? String(body.unitCost) : null,
-        date: body.date ? new Date(body.date).toISOString() : new Date().toISOString(),
+        date: body.date ? new Date(body.date).toISOString() : nowIso,
         branch: String(body.branch || "MAIN"),
         ownerEmail: getOwnerEmail(),
         createdAt: serverTimestamp(),
       };
-      await safeSetDoc(doc(db, "expenses", String(id)), record);
-      return jsonResponse({ ...record, createdAt: new Date().toISOString() });
+      await safeSetDoc(doc(db, "expenses", String(id)), record, {
+        skipInvalidate: true,
+      });
+      upsertCacheDoc("expenses", String(id), { ...record, createdAt: nowIso });
+      return jsonResponse({ ...record, createdAt: nowIso });
     }
 
     const expIdMatch = /^\/api\/expenses\/(\d+)$/.exec(pathname);
@@ -2242,14 +2497,18 @@ export async function apiFetch(
             : null,
         date: body.date ? new Date(body.date).toISOString() : new Date().toISOString(),
       };
-      await safeUpdateDoc(ref, updates);
+      await safeUpdateDoc(ref, updates, { skipInvalidate: true });
+      patchCacheDoc("expenses", expenseId, updates);
       return jsonResponse({ ...snap.data(), ...updates });
     }
 
     if (expIdMatch && method === "DELETE") {
       const op = requireStaffAuth();
       requireAdminRole(op);
-      await safeDeleteDoc(doc(db, "expenses", expIdMatch[1]));
+      await safeDeleteDoc(doc(db, "expenses", expIdMatch[1]), {
+        skipInvalidate: true,
+      });
+      removeCacheDoc("expenses", expIdMatch[1]);
       return jsonResponse({ success: true });
     }
 
@@ -2366,26 +2625,20 @@ export async function apiFetch(
         (v) => String(v.dbItem.category || "").toUpperCase() === "MEAL",
       );
 
-      const ownerEmail = getOwnerEmail();
-      const stockMovCount = verifiedItems.filter((v) =>
-        ["DRINK", "SNACK"].includes(String(v.dbItem.category || "").toUpperCase()),
-      ).length;
-      const [transactionId, startItemId, reservedMovId] = await Promise.all([
-        nextId("pos_transactions"),
-        reserveIdBlock("pos_transaction_items", verifiedItems.length),
-        stockMovCount > 0
-          ? reserveIdBlock("stock_movements", stockMovCount)
-          : Promise.resolve(0),
-      ]);
-      const ticketNumber = `#ORD-${1000 + transactionId}`;
-      let nextMovId = reservedMovId;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        throw new Error("Offline");
+      }
 
-      const batch = writeBatch(db);
-      batch.set(doc(db, "pos_transactions", String(transactionId)), {
+      const ownerEmail = getOwnerEmail();
+      const transactionId = await getNextPosTransactionIdFast();
+      const ticketNumber = `#ORD-${1000 + transactionId}`;
+      const kitchenStatus = hasMeals ? "PENDING" : "COMPLETED";
+
+      const txDocPayload = {
         id: transactionId,
         ticketNumber,
         orderType: orderType || "TAKEAWAY",
-        kitchenStatus: hasMeals ? "PENDING" : "COMPLETED",
+        kitchenStatus,
         cookingNotes: String(cookingNotes || "").slice(0, 500),
         subtotalAmount: safeSubtotal.toFixed(2),
         taxAmount: safeTax.toFixed(2),
@@ -2403,17 +2656,27 @@ export async function apiFetch(
         voidedAt: null,
         ownerEmail,
         createdAt: serverTimestamp(),
+      };
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, "pos_transactions", String(transactionId)), txDocPayload);
+      batch.set(doc(db, "counters", "pos_transactions"), {
+        value: transactionId,
+        ownerEmail,
+        updatedAt: serverTimestamp(),
       });
 
-      let curItemId = startItemId;
+      const createdTxItems: Array<{ id: number; payload: Record<string, any> }> = [];
+      const updatedStockEntries: Array<{ id: number; nextStock: string }> = [];
+      const createdMovements: Array<{ id: number; payload: Record<string, any> }> = [];
+
       for (const v of verifiedItems) {
         const itemCategory = String(v.dbItem.category || "MEAL").toUpperCase();
         const addonsStr = Array.isArray(v.raw.addons)
           ? v.raw.addons.map((a: any) => a.name || a).join(", ")
           : String(v.raw.addons || "");
-        const txItemId = curItemId++;
-
-        batch.set(doc(db, "pos_transaction_items", String(txItemId)), {
+        const txItemId = generateFastUniqueIntId();
+        const txItemPayload = {
           id: txItemId,
           transactionId,
           itemId: v.dbItem.id,
@@ -2425,7 +2688,10 @@ export async function apiFetch(
           unitPrice: v.unitPrice.toFixed(4),
           cogsAtSale: v.cogs.toFixed(4),
           ownerEmail,
-        });
+        };
+
+        batch.set(doc(db, "pos_transaction_items", String(txItemId)), txItemPayload);
+        createdTxItems.push({ id: txItemId, payload: txItemPayload });
 
         if (itemCategory === "DRINK" || itemCategory === "SNACK") {
           const curStock = parseFloat(v.dbItem.currentStock || "0");
@@ -2434,8 +2700,13 @@ export async function apiFetch(
             currentStock: nextStock.toString(),
             lastUpdated: serverTimestamp(),
           });
-          const movId = nextMovId++;
-          batch.set(doc(db, "stock_movements", String(movId)), {
+          updatedStockEntries.push({
+            id: Number(v.dbItem.id),
+            nextStock: nextStock.toString(),
+          });
+
+          const movId = generateFastUniqueIntId();
+          const movPayload = {
             id: movId,
             itemId: v.dbItem.id,
             type: "SALE",
@@ -2444,22 +2715,67 @@ export async function apiFetch(
             reason: `POS Sale ${ticketNumber}`,
             ownerEmail,
             createdAt: serverTimestamp(),
-          });
+          };
+          batch.set(doc(db, "stock_movements", String(movId)), movPayload);
+          createdMovements.push({ id: movId, payload: movPayload });
         }
       }
 
-      await safeCommitBatch(batch, "pos_transactions");
-      invalidateCollectionCache(
-        "pos_transactions",
-        "pos_transaction_items",
-        "inventory_items",
-        "stock_movements",
-      );
+      // With Firestore persistentLocalCache, batch.commit() writes atomically to local IndexedDB
+      // immediately and syncs to Firestore in the background. Race with a short cap so slow 3G/flaky
+      // connections never stall receipt display for 5 seconds while still catching fast rule errors.
+      const commitPromise = batch.commit();
+      let settledBeforeCap = false;
+      await Promise.race([
+        commitPromise.then(
+          () => {
+            settledBeforeCap = true;
+          },
+          (err) => {
+            settledBeforeCap = true;
+            handleFirestoreError(err, OperationType.WRITE, "pos_transactions");
+          },
+        ),
+        new Promise<void>((resolve) => setTimeout(resolve, 350)),
+      ]);
+      if (!settledBeforeCap) {
+        void commitPromise.catch((err) => {
+          console.error("Background checkout batch commit failed:", err);
+          invalidateCollectionCache(
+            "pos_transactions",
+            "pos_transaction_items",
+            "inventory_items",
+            "stock_movements",
+          );
+        });
+      }
+
+      // Patch in-memory caches in-place so Orders, KDS, Till, and EOD update immediately with 0 extra reads
+      upsertCacheDoc("pos_transactions", String(transactionId), {
+        ...txDocPayload,
+        createdAt: transactionDateIso,
+      });
+      for (const ti of createdTxItems) {
+        upsertCacheDoc("pos_transaction_items", String(ti.id), ti.payload);
+      }
+      for (const se of updatedStockEntries) {
+        patchCacheDoc("inventory_items", String(se.id), {
+          currentStock: se.nextStock,
+          lastUpdated: transactionDateIso,
+        });
+      }
+      for (const mv of createdMovements) {
+        upsertCacheDoc("stock_movements", String(mv.id), {
+          ...mv.payload,
+          createdAt: transactionDateIso,
+        });
+      }
+
       return jsonResponse({
         success: true,
         transactionId,
         ticketNumber,
-        kitchenStatus: hasMeals ? "PENDING" : "COMPLETED",
+        kitchenStatus,
       });
     }
 
@@ -2552,7 +2868,12 @@ export async function apiFetch(
       ) {
         return jsonResponse({ error: "Invalid kitchen status" }, 400);
       }
-      await safeUpdateDoc(doc(db, "pos_transactions", txId), { kitchenStatus });
+      await safeUpdateDoc(
+        doc(db, "pos_transactions", txId),
+        { kitchenStatus },
+        { skipInvalidate: true },
+      );
+      patchCacheDoc("pos_transactions", txId, { kitchenStatus });
       return jsonResponse({ success: true, kitchenStatus });
     }
 
@@ -2678,40 +2999,70 @@ export async function apiFetch(
         );
       }
       const ticketLabel = existing.ticketNumber || `#ORD-${1000 + transactionId}`;
-      const allItems = await listCollectionDocs("pos_transaction_items");
+      const [allItems, allInv] = await Promise.all([
+        listCollectionDocs("pos_transaction_items"),
+        listCollectionDocs("inventory_items"),
+      ]);
       const items = allItems.filter((i) => i.transactionId === transactionId);
-      const allInv = await listCollectionDocs("inventory_items");
       const invById = new Map(allInv.map((i) => [i.id, i]));
+      const nowIso = new Date().toISOString();
+      const ownerEmail = getOwnerEmail();
+      const voidBatch = writeBatch(db);
+      const restoredStocks: Array<{ itemId: number; next: string }> = [];
+      const createdMovs: Array<{ id: number; payload: Record<string, any> }> = [];
 
       for (const item of items) {
         const inv = invById.get(item.itemId);
         if (inv && (inv.category === "DRINK" || inv.category === "SNACK")) {
           const cur = parseFloat(inv.currentStock || "0");
           const next = cur + parseFloat(item.quantity || "0");
-          await safeUpdateDoc(doc(db, "inventory_items", String(item.itemId)), {
+          voidBatch.update(doc(db, "inventory_items", String(item.itemId)), {
             currentStock: String(next),
             lastUpdated: serverTimestamp(),
           });
-          const movId = await nextId("stock_movements");
-          await safeSetDoc(doc(db, "stock_movements", String(movId)), {
+          restoredStocks.push({ itemId: item.itemId, next: String(next) });
+
+          const movId = generateFastUniqueIntId();
+          const movPayload = {
             id: movId,
             itemId: item.itemId,
             type: "IN",
             quantity: String(item.quantity),
-            date: new Date().toISOString(),
+            date: nowIso,
             reason: `Voided POS Order ${ticketLabel}`,
-            ownerEmail: getOwnerEmail(),
+            ownerEmail,
             createdAt: serverTimestamp(),
-          });
+          };
+          voidBatch.set(doc(db, "stock_movements", String(movId)), movPayload);
+          createdMovs.push({ id: movId, payload: movPayload });
         }
       }
 
-      await safeUpdateDoc(txRef, {
+      const voidPatch = {
         status: "VOIDED",
         kitchenStatus: "COMPLETED",
         voidedBy: String(op.name || "Manager").slice(0, 120),
-        voidedAt: new Date().toISOString(),
+        voidedAt: nowIso,
+      };
+      voidBatch.update(txRef, voidPatch);
+      await safeCommitBatch(voidBatch, "pos_transactions", {
+        skipInvalidate: true,
       });
+
+      patchCacheDoc("pos_transactions", String(transactionId), voidPatch);
+      for (const rs of restoredStocks) {
+        patchCacheDoc("inventory_items", String(rs.itemId), {
+          currentStock: rs.next,
+          lastUpdated: nowIso,
+        });
+      }
+      for (const mv of createdMovs) {
+        upsertCacheDoc("stock_movements", String(mv.id), {
+          ...mv.payload,
+          createdAt: nowIso,
+        });
+      }
+
       await writeActivityLog(
         op.id,
         op.name,
@@ -2992,17 +3343,36 @@ export async function apiFetch(
           ? body.notes.trim().slice(0, 300)
           : existing?.notes || "";
 
-      await safeSetDoc(ref, {
-        date: rawDate,
-        openingFloat: nextOpeningFloat,
-        openingFloatSetBy,
-        openingFloatSetAt,
-        closingCount: nextClosingCount,
-        closingCountedBy,
-        closingCountedAt,
-        notes: nextNotes,
-        ownerEmail: getOwnerEmail(),
-        updatedAt: serverTimestamp(),
+      await safeSetDoc(
+        ref,
+        {
+          date: rawDate,
+          openingFloat: nextOpeningFloat,
+          openingFloatSetBy,
+          openingFloatSetAt,
+          closingCount: nextClosingCount,
+          closingCountedBy,
+          closingCountedAt,
+          notes: nextNotes,
+          ownerEmail: getOwnerEmail(),
+          updatedAt: serverTimestamp(),
+        },
+        { skipInvalidate: true },
+      );
+
+      tillShiftDocCache.set(rawDate, {
+        data: {
+          date: rawDate,
+          openingFloat: nextOpeningFloat,
+          openingFloatSetBy,
+          openingFloatSetAt,
+          closingCount: nextClosingCount,
+          closingCountedBy,
+          closingCountedAt,
+          notes: nextNotes,
+          updatedAt: nowIso,
+        },
+        expiresAt: Date.now() + 60_000,
       });
 
       const metrics = await computeDailyCashMetrics(rawDate);
@@ -3172,7 +3542,8 @@ export async function apiFetch(
       const parsedTxId = transactionId
         ? parseInt(String(transactionId), 10)
         : null;
-      const id = await nextId("customer_feedback");
+      const id = generateFastUniqueIntId();
+      const nowIso = new Date().toISOString();
       const record = {
         id,
         transactionId:
@@ -3191,12 +3562,18 @@ export async function apiFetch(
         ownerEmail: getOwnerEmail(),
         createdAt: serverTimestamp(),
       };
-      await safeSetDoc(doc(db, "customer_feedback", String(id)), record);
+      await safeSetDoc(doc(db, "customer_feedback", String(id)), record, {
+        skipInvalidate: true,
+      });
+      upsertCacheDoc("customer_feedback", String(id), {
+        ...record,
+        createdAt: nowIso,
+      });
       return jsonResponse({
         success: true,
         feedback: {
           ...record,
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
           averageRating: exactAverage,
         },
       });
@@ -3239,7 +3616,10 @@ export async function apiFetch(
     if (fbIdMatch && method === "DELETE") {
       const op = requireStaffAuth();
       requireAdminRole(op);
-      await safeDeleteDoc(doc(db, "customer_feedback", fbIdMatch[1]));
+      await safeDeleteDoc(doc(db, "customer_feedback", fbIdMatch[1]), {
+        skipInvalidate: true,
+      });
+      removeCacheDoc("customer_feedback", fbIdMatch[1]);
       return jsonResponse({ success: true });
     }
 

@@ -240,7 +240,30 @@ export default function FinanceManager({ isSidebarCollapsed = false }: FinanceMa
       });
     }
     fetchFinancialData();
-    const onSynced = () => fetchFinancialData();
+    const onSynced = (evt: Event) => {
+      const detail = evt instanceof CustomEvent ? evt.detail : null;
+      if (
+        !startDate &&
+        !endDate &&
+        detail &&
+        Array.isArray(detail.refreshedCaches) &&
+        detail.refreshedCaches.includes("financial_report") &&
+        detail.refreshedCaches.includes("expenses") &&
+        detail.refreshedCaches.includes("pos_sales")
+      ) {
+        Promise.all([
+          getCacheItem<FinancialReport>("financial_report").catch(() => null),
+          getCacheItem<Expense[]>("expenses").catch(() => null),
+          getCacheItem<any[]>("pos_sales").catch(() => null),
+        ]).then(([cachedRep, cachedExp, cachedSales]) => {
+          if (cachedRep) setReport(cachedRep);
+          if (Array.isArray(cachedExp)) setExpenses(cachedExp);
+          if (Array.isArray(cachedSales)) setRecentInflows(cachedSales);
+        });
+        return;
+      }
+      fetchFinancialData();
+    };
     window.addEventListener("kota-data-synced", onSynced);
     return () => window.removeEventListener("kota-data-synced", onSynced);
   }, [startDate, endDate]);

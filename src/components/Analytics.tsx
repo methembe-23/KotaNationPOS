@@ -182,7 +182,23 @@ export default function Analytics() {
   };
 
   const loadDailyEod = async (targetDate: string) => {
-    setEodLoading(true);
+    let hydrated = false;
+    try {
+      const cachedList = await getAllCachedEodSummaries();
+      if (cachedList.length > 0) {
+        setCachedEodList(cachedList);
+        const match = cachedList.find((s) => s.date === targetDate);
+        if (match) {
+          setEodSummary(match);
+          hydrated = true;
+        }
+      }
+    } catch {
+      // ignore cache error
+    }
+    if (!hydrated) {
+      setEodLoading(true);
+    }
     try {
       const res = await fetchWithAuth(
         `/api/eod/summary?date=${encodeURIComponent(targetDate)}`,
@@ -365,7 +381,27 @@ export default function Analytics() {
 
   useEffect(() => {
     fetchAnalytics();
-    const onSynced = () => fetchAnalytics();
+    const onSynced = (evt: Event) => {
+      const detail = evt instanceof CustomEvent ? evt.detail : null;
+      if (
+        !startDate &&
+        !endDate &&
+        detail &&
+        Array.isArray(detail.refreshedCaches) &&
+        detail.refreshedCaches.includes("analytics")
+      ) {
+        getCacheItem<AnalyticsData>("analytics")
+          .then((cached) => {
+            if (cached) {
+              setData(cached);
+              setLoading(false);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      fetchAnalytics();
+    };
     window.addEventListener("kota-data-synced", onSynced);
     return () => window.removeEventListener("kota-data-synced", onSynced);
   }, [startDate, endDate]);

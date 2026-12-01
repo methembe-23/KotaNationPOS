@@ -143,7 +143,20 @@ export default function FeedbackManager() {
   };
 
   const fetchFeedback = async () => {
-    setLoading(true);
+    let hydrated = false;
+    try {
+      const cached = await getCacheItem<FeedbackItem[]>("feedback");
+      if (Array.isArray(cached) && cached.length > 0) {
+        setFeedbackList(cached);
+        setLoading(false);
+        hydrated = true;
+      }
+    } catch {
+      // ignore cache error
+    }
+    if (!hydrated) {
+      setLoading(true);
+    }
     try {
       const res = await fetchWithAuth("/api/portal/feedback");
       if (res.ok) {
@@ -155,18 +168,34 @@ export default function FeedbackManager() {
         return;
       }
     } catch {
-      // Offline — load cached feedback
+      // Offline — fall back to cached feedback
     }
-    const cached = await getCacheItem<FeedbackItem[]>("feedback");
-    if (Array.isArray(cached)) {
-      setFeedbackList(cached);
+    if (!hydrated) {
+      const cached = await getCacheItem<FeedbackItem[]>("feedback");
+      if (Array.isArray(cached)) {
+        setFeedbackList(cached);
+      }
     }
     setLoading(false);
   };
 
   useEffect(() => {
     fetchFeedback();
-    const onSynced = () => fetchFeedback();
+    const onSynced = (evt: Event) => {
+      const detail = evt instanceof CustomEvent ? evt.detail : null;
+      if (detail && Array.isArray(detail.refreshedCaches) && detail.refreshedCaches.includes("feedback")) {
+        getCacheItem<FeedbackItem[]>("feedback")
+          .then((cached) => {
+            if (Array.isArray(cached)) {
+              setFeedbackList(cached);
+              setLoading(false);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      fetchFeedback();
+    };
     window.addEventListener("kota-data-synced", onSynced);
     return () => window.removeEventListener("kota-data-synced", onSynced);
   }, []);

@@ -88,6 +88,13 @@ export default function UserManagement({
   };
 
   useEffect(() => {
+    getCacheItem<StaffUser[]>("staff_users")
+      .then((cached) => {
+        if (Array.isArray(cached) && cached.length > 0) {
+          setUsers((prev) => (prev.length === 0 ? cached : prev));
+        }
+      })
+      .catch(() => {});
     fetchUsers();
   }, []);
 
