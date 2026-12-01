@@ -49,6 +49,18 @@
       },
       "required": ["id", "email", "username", "name", "role", "branch", "passwordHash", "ownerEmail", "createdAt"]
     },
+    "StaffLoginDirectory": {
+      "title": "StaffLoginDirectory",
+      "description": "Maps normalized staff usernames to their active internal .local Firebase Auth handle",
+      "type": "object",
+      "properties": {
+        "usernameKey": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-z0-9_\\-]+$" },
+        "loginHandle": { "type": "string", "minLength": 3, "maxLength": 200, "pattern": "^[a-z0-9_\\-]+@(mufasatakeaways|mufasarestaurant)\\.local$" },
+        "ownerEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["usernameKey", "loginHandle", "ownerEmail", "updatedAt"]
+    },
     "AppSetting": {
       "title": "AppSetting",
       "description": "Store configuration key-value setting",
@@ -293,6 +305,10 @@
     "/staff_accounts/{staffId}": {
       "schema": { "$ref": "#/entities/StaffAccount" },
       "description": "POS staff shift accounts"
+    },
+    "/staff_login_directory/{usernameKey}": {
+      "schema": { "$ref": "#/entities/StaffLoginDirectory" },
+      "description": "Staff username to internal .local auth handle lookup"
     },
     "/app_settings/{settingKey}": {
       "schema": { "$ref": "#/entities/AppSetting" },

@@ -1,7 +1,12 @@
 import React, { useState } from "react";
 import { signInWithEmailAndPassword, signOut } from "firebase/auth";
 import { useAuth, setPendingOnlineUpgradeCredentials } from "./AuthContext";
-import { apiFetch, upsertSyncedUserForOfflineLogin } from "../lib/firestoreApi";
+import {
+  apiFetch,
+  normalizeUsernameKey,
+  resolveStaffLoginEmail,
+  upsertSyncedUserForOfflineLogin,
+} from "../lib/firestoreApi";
 import { auth } from "../lib/firebase";
 import {
   Loader2,
@@ -60,68 +65,89 @@ export default function Login() {
     setStatus("Authenticating credentials...");
 
     const cleanUser = username.toLowerCase().trim().replace(/\s+/g, "");
-    const userPart = cleanUser.split("@")[0];
+    const userKey = normalizeUsernameKey(username);
+    const userPart = userKey || cleanUser.split("@")[0];
+    const trimmedPassword = password.trim();
     const fbPassword = password.length < 6 ? password.padEnd(6, "0") : password;
+    const fbTrimmedPassword =
+      trimmedPassword.length < 6
+        ? trimmedPassword.padEnd(6, "0")
+        : trimmedPassword;
+
+    const loadMergedSyncedUsers = async (): Promise<any[]> => {
+      const mergedMap = new Map<string, any>();
+      const addUsers = (list: any) => {
+        if (!Array.isArray(list)) return;
+        for (const u of list) {
+          if (!u) continue;
+          const k =
+            normalizeUsernameKey(u.username || u.name || u.email) ||
+            String(u.email || u.username || u.id || "").trim().toLowerCase();
+          if (!k) continue;
+          const prev = mergedMap.get(k);
+          if (!prev || (!prev.passwordHash && u.passwordHash)) {
+            mergedMap.set(k, u);
+          } else if (u.passwordHash) {
+            mergedMap.set(k, u);
+          }
+        }
+      };
+
+      const idbUsers = await getCacheItem<any[]>("synced_users").catch(() => null);
+      addUsers(idbUsers);
+
+      const syncedData = safeStorage.getItem("synced_users");
+      if (syncedData) {
+        try {
+          addUsers(JSON.parse(syncedData));
+        } catch {
+          // ignore parse failure
+        }
+      }
+
+      return Array.from(mergedMap.values());
+    };
+
+    const matchUserRecord = (u: any): boolean => {
+      const uName = String(u.username || "").trim().toLowerCase();
+      const uNameKey = normalizeUsernameKey(u.username);
+      const uEmail = String(u.email || "").trim().toLowerCase();
+      const uEmailPrefix = uEmail.split("@")[0];
+      const uEmailKey = normalizeUsernameKey(uEmail);
+      const uFullName = String(u.name || "").trim().toLowerCase().replace(/\s+/g, "");
+      const uFullNameKey = normalizeUsernameKey(u.name);
+      return (
+        (Boolean(uEmail) && uEmail === cleanUser) ||
+        (Boolean(userKey) &&
+          (uNameKey === userKey ||
+            uFullNameKey === userKey ||
+            uEmailKey === userKey)) ||
+        (Boolean(uName) && uName.replace(/\s+/g, "") === userPart) ||
+        (Boolean(uEmailPrefix) && uEmailPrefix === userPart) ||
+        (Boolean(uFullName) && uFullName === userPart)
+      );
+    };
 
     const tryOfflineLogin = async (): Promise<boolean> => {
       try {
-        const mergedMap = new Map<string, any>();
-        const addUsers = (list: any) => {
-          if (!Array.isArray(list)) return;
-          for (const u of list) {
-            if (!u) continue;
-            const k = String(u.email || u.username || u.id || "").trim().toLowerCase();
-            if (!k) continue;
-            const prev = mergedMap.get(k);
-            // Prefer entry that has a valid passwordHash
-            if (!prev || (!prev.passwordHash && u.passwordHash)) {
-              mergedMap.set(k, u);
-            } else if (u.passwordHash) {
-              mergedMap.set(k, u);
-            }
-          }
-        };
-
-        const idbUsers = await getCacheItem<any[]>("synced_users").catch(() => null);
-        addUsers(idbUsers);
-
-        const syncedData = safeStorage.getItem("synced_users");
-        if (syncedData) {
-          try {
-            addUsers(JSON.parse(syncedData));
-          } catch {
-            // ignore parse failure
-          }
-        }
-
-        const syncedUsers = Array.from(mergedMap.values());
+        const syncedUsers = await loadMergedSyncedUsers();
 
         // Anti-tamper & clock-rollback verified offline license evaluation
         const idbSnap = await getLicenseSnapshotFromIDB().catch(() => null);
         const evaluatedLicense = evaluateOfflineLicense(licenseExpiry, idbSnap);
 
         if (syncedUsers.length > 0) {
-          const matchedUser = syncedUsers.find((u: any) => {
-            const uName = String(u.username || "").trim().toLowerCase();
-            const uEmail = String(u.email || "").trim().toLowerCase();
-            const uEmailPrefix = uEmail.split("@")[0];
-            const uFullName = String(u.name || "").trim().toLowerCase().replace(/\s+/g, "");
-            return (
-              (uEmail && uEmail === cleanUser) ||
-              (uName && uName === userPart) ||
-              (uEmailPrefix && uEmailPrefix === userPart) ||
-              (uFullName && uFullName === userPart)
-            );
-          });
+          const matchedUser = syncedUsers.find(matchUserRecord);
 
           if (matchedUser && matchedUser.passwordHash) {
-            const trimmedPwd = password.trim();
             const pwdMatch =
               bcrypt.compareSync(password, matchedUser.passwordHash) ||
-              (trimmedPwd !== password &&
-                bcrypt.compareSync(trimmedPwd, matchedUser.passwordHash)) ||
+              (trimmedPassword !== password &&
+                bcrypt.compareSync(trimmedPassword, matchedUser.passwordHash)) ||
               (fbPassword !== password &&
-                bcrypt.compareSync(fbPassword, matchedUser.passwordHash));
+                bcrypt.compareSync(fbPassword, matchedUser.passwordHash)) ||
+              (fbTrimmedPassword !== fbPassword &&
+                bcrypt.compareSync(fbTrimmedPassword, matchedUser.passwordHash));
             if (pwdMatch) {
               if (evaluatedLicense.expired && matchedUser.role !== "SUPER_ADMIN") {
                 setShowLicenseExpiredModal(true);
@@ -168,29 +194,74 @@ export default function Login() {
 
       await beginInteractiveLogin();
 
-      const candidates = cleanUser.includes("@")
-        ? [cleanUser]
-        : [
-            `${userPart}@mufasatakeaways.local`,
-            `${userPart}@mufasarestaurant.local`,
-          ];
+      // Resolve the active internal login handle (supports accounts created, reset, or recreated after wipe)
+      const [directoryHandle, cachedUsers] = await Promise.all([
+        resolveStaffLoginEmail(username).catch(() => null),
+        loadMergedSyncedUsers().catch(() => [] as any[]),
+      ]);
+      const cachedMatch = cachedUsers.find(matchUserRecord);
+      const cachedHandle =
+        cachedMatch && typeof cachedMatch.email === "string" && cachedMatch.email.includes("@")
+          ? cachedMatch.email.trim().toLowerCase()
+          : null;
+
+      const candidateSet = new Set<string>();
+      if (cleanUser.includes("@")) {
+        candidateSet.add(cleanUser);
+      }
+      if (directoryHandle) {
+        candidateSet.add(directoryHandle);
+      }
+      if (cachedHandle) {
+        candidateSet.add(cachedHandle);
+      }
+      if (userPart) {
+        candidateSet.add(`${userPart}@mufasatakeaways.local`);
+        candidateSet.add(`${userPart}@mufasarestaurant.local`);
+      }
+      const candidates = Array.from(candidateSet);
+
+      const passwordCandidates = Array.from(
+        new Set(
+          [fbPassword, fbTrimmedPassword].filter((p) => p.length > 0),
+        ),
+      );
 
       let signedIn = false;
+      let matchedPwdForApi = password;
       let lastAuthErr: any = null;
       for (const candidateEmail of candidates) {
-        try {
-          await signInWithEmailAndPassword(auth, candidateEmail, fbPassword);
-          signedIn = true;
-          break;
-        } catch (err: any) {
-          lastAuthErr = err;
-          const code = err?.code || "";
-          if (
-            code === "auth/user-not-found" ||
-            code === "auth/invalid-credential"
-          ) {
-            continue;
+        for (const candidatePwd of passwordCandidates) {
+          try {
+            await signInWithEmailAndPassword(auth, candidateEmail, candidatePwd);
+            signedIn = true;
+            matchedPwdForApi =
+              candidatePwd === fbTrimmedPassword && trimmedPassword !== password
+                ? trimmedPassword
+                : password;
+            break;
+          } catch (err: any) {
+            lastAuthErr = err;
+            const code = err?.code || "";
+            if (
+              code === "auth/user-not-found" ||
+              code === "auth/invalid-credential" ||
+              code === "auth/wrong-password" ||
+              code === "auth/invalid-email"
+            ) {
+              continue;
+            }
+            break;
           }
+        }
+        if (signedIn) break;
+        const code = lastAuthErr?.code || "";
+        if (
+          code !== "auth/user-not-found" &&
+          code !== "auth/invalid-credential" &&
+          code !== "auth/wrong-password" &&
+          code !== "auth/invalid-email"
+        ) {
           break;
         }
       }
@@ -226,7 +297,7 @@ export default function Login() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           username: userPart,
-          password,
+          password: matchedPwdForApi,
         }),
       });
 
@@ -236,7 +307,7 @@ export default function Login() {
         try {
           const updatedSyncedUsers = upsertSyncedUserForOfflineLogin(
             data.user || { username: userPart, email: auth.currentUser?.email || "" },
-            password,
+            matchedPwdForApi,
           );
           if (updatedSyncedUsers.length > 0) {
             setCacheItem("synced_users", updatedSyncedUsers).catch(() => {});

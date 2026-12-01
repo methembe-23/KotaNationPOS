@@ -124,6 +124,17 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidStaffLoginEntry(data) {
+      return data.keys().hasAll(['usernameKey', 'loginHandle', 'ownerEmail', 'updatedAt']) &&
+        data.keys().hasOnly(['usernameKey', 'loginHandle', 'ownerEmail', 'updatedAt']) &&
+        data.usernameKey is string && data.usernameKey.size() >= 1 && data.usernameKey.size() <= 80 &&
+        data.usernameKey.matches('^[a-z0-9_\\-]+$') &&
+        data.loginHandle is string && data.loginHandle.size() >= 3 && data.loginHandle.size() <= 200 &&
+        data.loginHandle.matches('^[a-z0-9_\\-]+@(mufasatakeaways|mufasarestaurant)\\.local$') &&
+        isValidOwnerEmail(data.ownerEmail) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidAppSetting(data) {
       return data.keys().hasAll(['key', 'value', 'ownerEmail', 'updatedAt']) &&
         data.keys().hasOnly(['key', 'value', 'ownerEmail', 'updatedAt']) &&
@@ -401,6 +412,22 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'username', 'name', 'role', 'branch', 'passwordHash']);
       allow delete: if isValidId(staffId) && isAdmin() && isOwnerResource();
+    }
+
+    match /staff_login_directory/{usernameKey} {
+      allow get: if isValidId(usernameKey);
+      allow list: if isOwnerListResource();
+      allow create: if isValidId(usernameKey) && isAdmin() && isOwnerIncoming() &&
+        isValidStaffLoginEntry(incoming()) &&
+        incoming().usernameKey == usernameKey &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(usernameKey) && isAdmin() && isOwnerResource() &&
+        isValidStaffLoginEntry(incoming()) &&
+        incoming().usernameKey == existing().usernameKey &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['loginHandle', 'updatedAt']);
+      allow delete: if isValidId(usernameKey) && isAdmin() && isOwnerResource();
     }
 
     match /app_settings/{settingKey} {

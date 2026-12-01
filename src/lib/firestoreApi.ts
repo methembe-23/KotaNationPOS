@@ -908,6 +908,80 @@ export async function getServerDbWipedAt(): Promise<number | null> {
   return null;
 }
 
+export function normalizeUsernameKey(raw: string): string {
+  return String(raw || "")
+    .split("@")[0]
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 80);
+}
+
+const VALID_LOCAL_LOGIN_HANDLE_RE =
+  /^[a-z0-9_-]+@(mufasatakeaways|mufasarestaurant)\.local$/;
+
+async function upsertStaffLoginDirectory(
+  usernameKey: string,
+  loginHandle: string,
+): Promise<void> {
+  const key = normalizeUsernameKey(usernameKey);
+  const handle = String(loginHandle || "").trim().toLowerCase();
+  if (!key || !VALID_LOCAL_LOGIN_HANDLE_RE.test(handle)) return;
+  try {
+    await setDoc(doc(db, "staff_login_directory", key), {
+      usernameKey: key,
+      loginHandle: handle,
+      ownerEmail: getOwnerEmail(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn("staff_login_directory write failed:", err);
+  }
+}
+
+async function deleteStaffLoginDirectory(usernameKey: string): Promise<void> {
+  const key = normalizeUsernameKey(usernameKey);
+  if (!key) return;
+  try {
+    await deleteDoc(doc(db, "staff_login_directory", key));
+  } catch {
+    // ignore if entry did not exist
+  }
+}
+
+export async function resolveStaffLoginEmail(
+  usernameInput: string,
+): Promise<string | null> {
+  const key = normalizeUsernameKey(usernameInput);
+  if (!key) return null;
+  const ref = doc(db, "staff_login_directory", key);
+  try {
+    const isOnline =
+      typeof navigator === "undefined" ? true : navigator.onLine !== false;
+    let snap;
+    if (isOnline) {
+      try {
+        snap = await getDocFromServer(ref);
+      } catch {
+        snap = await getDoc(ref);
+      }
+    } else {
+      snap = await getDoc(ref);
+    }
+    if (snap && snap.exists()) {
+      const handle = String(snap.data()?.loginHandle || "")
+        .trim()
+        .toLowerCase();
+      if (VALID_LOCAL_LOGIN_HANDLE_RE.test(handle)) {
+        return handle;
+      }
+    }
+  } catch {
+    // fallback to default domain candidates
+  }
+  return null;
+}
+
 export function upsertSyncedUserForOfflineLogin(
   userRecord: {
     id?: number;
@@ -933,13 +1007,18 @@ export function upsertSyncedUserForOfflineLogin(
   const usernameNorm = String(userRecord.username || emailLower.split("@")[0] || "")
     .trim()
     .toUpperCase();
-  const key = (emailLower || usernameNorm).toLowerCase();
-  if (!key) return existing;
+  const normalizedKey =
+    normalizeUsernameKey(userRecord.username || userRecord.name || emailLower) ||
+    emailLower;
+  if (!normalizedKey) return existing;
 
   const existingMatch = existing.find((u) => {
     const ue = String(u.email || "").trim().toLowerCase();
-    const uu = String(u.username || "").trim().toLowerCase();
-    return (emailLower && ue === emailLower) || (usernameNorm && uu === usernameNorm.toLowerCase());
+    const uk = normalizeUsernameKey(u.username || u.name || ue);
+    return (
+      (emailLower && ue === emailLower) ||
+      (normalizedKey && uk === normalizedKey)
+    );
   });
 
   const computedHash = rawPassword
@@ -958,10 +1037,12 @@ export function upsertSyncedUserForOfflineLogin(
 
   const map = new Map<string, any>();
   for (const u of existing) {
-    const k = String(u.email || u.username || u.id).trim().toLowerCase();
+    const k =
+      normalizeUsernameKey(u.username || u.name || u.email) ||
+      String(u.email || u.id || "").trim().toLowerCase();
     if (k) map.set(k, u);
   }
-  map.set(key, nextEntry);
+  map.set(normalizedKey, nextEntry);
   const merged = Array.from(map.values());
   safeStorage.setItem("synced_users", JSON.stringify(merged));
   return merged;
@@ -1173,36 +1254,109 @@ async function writeActivityLog(
 }
 
 async function provisionSecondaryAuthAccount(
-  email: string,
+  usernameKey: string,
+  preferredEmail: string,
   password: string,
   displayName: string,
   role: string,
-) {
+  options?: { allowAliasFallback?: boolean; writeDirectory?: boolean },
+): Promise<{ ok: boolean; authEmail: string; uid?: string; error?: string }> {
+  const key = normalizeUsernameKey(usernameKey || preferredEmail);
+  const normalizedPreferred = String(preferredEmail || "").trim().toLowerCase();
+  const primaryEmail = VALID_LOCAL_LOGIN_HANDLE_RE.test(normalizedPreferred)
+    ? normalizedPreferred
+    : `${key}@mufasatakeaways.local`;
+
+  if (!key || !VALID_LOCAL_LOGIN_HANDLE_RE.test(primaryEmail)) {
+    return {
+      ok: false,
+      authEmail: primaryEmail,
+      error: "Username must contain at least one letter or number (A–Z, 0–9).",
+    };
+  }
+
+  const secondaryAuth = getSecondaryAuth();
+  let uid: string | null = null;
+  let actualEmail = primaryEmail;
+
+  const mapAuthError = (err: any): string => {
+    const code = String(err?.code || "");
+    if (code === "auth/operation-not-allowed") {
+      return "Email/Password sign-in is disabled in Firebase Console. Enable it under Authentication → Sign-in method.";
+    }
+    if (code === "auth/weak-password") {
+      return "Password does not meet security requirements. Please use at least 6 characters.";
+    }
+    if (code === "auth/network-request-failed") {
+      return "Network error while creating login credentials. Check your internet connection and try again.";
+    }
+    if (code === "auth/too-many-requests") {
+      return "Too many authentication requests. Please wait a moment and try again.";
+    }
+    if (code === "auth/invalid-email") {
+      return "Username contains unsupported characters. Use letters, numbers, hyphens, or underscores.";
+    }
+    return err?.message || "Failed to provision Firebase login credentials.";
+  };
+
   try {
-    const secondaryAuth = getSecondaryAuth();
-    let uid: string | null = null;
     try {
       const cred = await createUserWithEmailAndPassword(
         secondaryAuth,
-        email,
+        primaryEmail,
         password,
       );
       uid = cred.user.uid;
+      actualEmail = primaryEmail;
     } catch (err: any) {
       if (err?.code === "auth/email-already-in-use") {
-        const cred = await signInWithEmailAndPassword(
-          secondaryAuth,
-          email,
-          password,
-        );
-        uid = cred.user.uid;
+        // First check if the existing Auth account already matches this exact password
+        try {
+          const cred = await signInWithEmailAndPassword(
+            secondaryAuth,
+            primaryEmail,
+            password,
+          );
+          uid = cred.user.uid;
+          actualEmail = primaryEmail;
+        } catch (signInErr: any) {
+          if (options?.allowAliasFallback === false) {
+            return {
+              ok: false,
+              authEmail: primaryEmail,
+              error: mapAuthError(signInErr),
+            };
+          }
+          // Existing Auth account has an old password (e.g. after Reset Password, Delete, or Wipe).
+          // Mint a guaranteed-fresh internal .local auth handle and register it in staff_login_directory.
+          const suffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+          const aliasEmail = `${key.slice(0, 60)}-${suffix}@mufasatakeaways.local`;
+          const cred = await createUserWithEmailAndPassword(
+            secondaryAuth,
+            aliasEmail,
+            password,
+          );
+          uid = cred.user.uid;
+          actualEmail = aliasEmail;
+        }
       } else {
-        throw err;
+        return {
+          ok: false,
+          authEmail: primaryEmail,
+          error: mapAuthError(err),
+        };
       }
     } finally {
       await signOut(secondaryAuth).catch(() => {});
     }
-    if (!uid) return;
+
+    if (!uid) {
+      return {
+        ok: false,
+        authEmail: actualEmail,
+        error: "Could not obtain user ID from authentication service.",
+      };
+    }
 
     const userRef = doc(db, "users", uid);
     const existingUserSnap = await getDoc(userRef).catch(() => null);
@@ -1215,7 +1369,7 @@ async function provisionSecondaryAuthAccount(
     } else {
       await setDoc(userRef, {
         uid,
-        email,
+        email: actualEmail,
         displayName: displayName.slice(0, 120),
         role,
         createdAt: serverTimestamp(),
@@ -1229,14 +1383,25 @@ async function provisionSecondaryAuthAccount(
       if (!existingAdminSnap || !existingAdminSnap.exists()) {
         await setDoc(adminRef, {
           uid,
-          email,
+          email: actualEmail,
           grantedBy: auth.currentUser?.uid || uid,
           createdAt: serverTimestamp(),
         });
       }
     }
-  } catch {
-    // Account creation/sign-in failed or sign-up is restricted in Console
+
+    if (options?.writeDirectory !== false) {
+      await upsertStaffLoginDirectory(key, actualEmail);
+    }
+
+    return { ok: true, authEmail: actualEmail, uid };
+  } catch (err: any) {
+    console.error("provisionSecondaryAuthAccount failed:", err);
+    return {
+      ok: false,
+      authEmail: actualEmail,
+      error: mapAuthError(err),
+    };
   }
 }
 
@@ -1427,12 +1592,21 @@ export async function seedDefaultDataInFirestore(force = false): Promise<void> {
             createdAt: serverTimestamp(),
           });
           if (u.email.toLowerCase() !== lowerEmail) {
-            await provisionSecondaryAuthAccount(
+            const seedProv = await provisionSecondaryAuthAccount(
+              normalizeUsernameKey(u.username),
               u.email,
               fbPassword,
               u.name,
               u.role,
+              { allowAliasFallback: false },
             );
+            if (seedProv.ok && seedProv.authEmail !== u.email) {
+              await safeUpdateDoc(doc(db, "staff_accounts", String(id)), {
+                email: seedProv.authEmail,
+              }).catch(() => {});
+            }
+          } else {
+            await upsertStaffLoginDirectory(normalizeUsernameKey(u.username), u.email);
           }
         }
       }
@@ -2244,7 +2418,8 @@ export async function apiFetch(
         .toLowerCase()
         .trim();
       const usernamePart = rawIdentifier.split("@")[0].replace(/\s+/g, "");
-      if (!usernamePart || !body.password) {
+      const usernameKey = normalizeUsernameKey(rawIdentifier);
+      if ((!usernamePart && !usernameKey) || !body.password) {
         return jsonResponse(
           { error: "Username and password are required" },
           400,
@@ -2259,26 +2434,43 @@ export async function apiFetch(
 
       let staffList: any[] = [];
       if (isPrivilegedEmail) {
-        staffList = await listCollectionDocs("staff_accounts");
+        staffList = await listCollectionDocs("staff_accounts", { forceFresh: true });
       } else {
         try {
           const ownQ = query(
             collection(db, "staff_accounts"),
             where("email", "==", auth.currentUser.email),
           );
-          const ownSnap = await getDocs(ownQ);
+          let ownSnap;
+          try {
+            ownSnap = await getDocsFromServer(ownQ);
+          } catch {
+            ownSnap = await getDocs(ownQ);
+          }
           staffList = ownSnap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+          if (staffList.length === 0) {
+            // Fallback to full store staff list in case of email casing difference or newly created account
+            staffList = await listCollectionDocs("staff_accounts", { forceFresh: true }).catch(() => []);
+          }
         } catch (err) {
           handleFirestoreError(err, OperationType.LIST, "staff_accounts");
         }
       }
 
-      let matched = staffList.find(
-        (u) =>
-          String(u.email || "").toLowerCase().split("@")[0] === usernamePart ||
-          String(u.username || "").toLowerCase() === usernamePart ||
-          String(u.name || "").toLowerCase().replace(/\s+/g, "") === usernamePart,
-      );
+      let matched =
+        staffList.find(
+          (u) => String(u.email || "").toLowerCase() === authEmail,
+        ) ||
+        staffList.find(
+          (u) =>
+            (usernameKey &&
+              (normalizeUsernameKey(u.username) === usernameKey ||
+                normalizeUsernameKey(u.name) === usernameKey ||
+                normalizeUsernameKey(u.email) === usernameKey)) ||
+            String(u.email || "").toLowerCase().split("@")[0] === usernamePart ||
+            String(u.username || "").toLowerCase().replace(/\s+/g, "") === usernamePart ||
+            String(u.name || "").toLowerCase().replace(/\s+/g, "") === usernamePart,
+        );
 
       if (!matched) {
         // Fallback if Firebase Auth verified user before initial seeding occurred
@@ -2443,6 +2635,12 @@ export async function apiFetch(
     }
 
     if (pathname === "/api/users" && method === "POST") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Creating staff accounts requires an active internet connection." },
+          503,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const { email, username, password, name, role, branch } = body;
@@ -2452,32 +2650,59 @@ export async function apiFetch(
           403,
         );
       }
-      const cleanUser = String(username || email || "")
-        .split("@")[0]
-        .toLowerCase()
-        .trim()
-        .replace(/\s+/g, "");
-      if (!cleanUser || !password) {
+      const cleanUser = normalizeUsernameKey(username || email || "");
+      const rawPwd = String(password || "");
+      if (!cleanUser || !rawPwd.trim()) {
         return jsonResponse(
-          { error: "Username and password are required" },
+          { error: "Username (letters/numbers) and password are required" },
           400,
         );
       }
-      const fbPassword =
-        String(password).length < 6
-          ? String(password).padEnd(6, "0")
-          : String(password);
+
+      const existingStaff = await listCollectionDocs("staff_accounts", { forceFresh: true });
+      const duplicate = existingStaff.find(
+        (u) =>
+          normalizeUsernameKey(u.username) === cleanUser ||
+          normalizeUsernameKey(u.name) === cleanUser,
+      );
+      if (duplicate) {
+        return jsonResponse(
+          {
+            error: `Username "${String(duplicate.username || cleanUser).toUpperCase()}" already exists. Use Reset Password to change its password or pick another username.`,
+          },
+          409,
+        );
+      }
+
+      const fbPassword = rawPwd.length < 6 ? rawPwd.padEnd(6, "0") : rawPwd;
       const passwordHash = bcrypt.hashSync(fbPassword, 8);
-      const displayName = String(name || username || cleanUser).toUpperCase();
-      const staffEmail = `${cleanUser}@mufasatakeaways.local`;
+      const displayName = String(name || username || cleanUser).trim().toUpperCase();
+      const targetRole = role || "CASHIER";
+      const targetBranch = branch || "MAIN";
+
+      // Provision Firebase Auth + Firestore users/{uid} + staff_login_directory BEFORE saving staff_accounts
+      const prov = await provisionSecondaryAuthAccount(
+        cleanUser,
+        `${cleanUser}@mufasatakeaways.local`,
+        fbPassword,
+        displayName,
+        targetRole,
+      );
+      if (!prov.ok) {
+        return jsonResponse(
+          { error: prov.error || "Failed to create login credentials for this account." },
+          400,
+        );
+      }
+
       const id = await nextId("staff_accounts");
       const docData = {
         id,
-        email: staffEmail,
+        email: prov.authEmail,
         username: displayName,
         name: displayName,
-        role: role || "CASHIER",
-        branch: branch || "MAIN",
+        role: targetRole,
+        branch: targetBranch,
         passwordHash,
         ownerEmail: getOwnerEmail(),
         createdAt: serverTimestamp(),
@@ -2488,12 +2713,20 @@ export async function apiFetch(
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `staff_accounts/${id}`);
       }
-      await provisionSecondaryAuthAccount(
-        staffEmail,
+
+      upsertSyncedUserForOfflineLogin(
+        {
+          id,
+          email: docData.email,
+          username: displayName,
+          name: displayName,
+          role: docData.role,
+          branch: docData.branch,
+          passwordHash,
+        },
         fbPassword,
-        displayName,
-        docData.role,
       );
+
       return jsonResponse({
         id,
         email: docData.email,
@@ -2507,11 +2740,18 @@ export async function apiFetch(
 
     const userPwdMatch = /^\/api\/users\/(\d+)\/password$/.exec(pathname);
     if (userPwdMatch && method === "PUT") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Resetting staff passwords requires an active internet connection." },
+          503,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const targetId = userPwdMatch[1];
       const { password } = body;
-      if (!password) {
+      const rawPwd = String(password || "");
+      if (!rawPwd.trim()) {
         return jsonResponse({ error: "Password is required" }, 400);
       }
       const ref = doc(db, "staff_accounts", targetId);
@@ -2519,20 +2759,62 @@ export async function apiFetch(
       if (!snap.exists()) {
         return jsonResponse({ error: "User not found" }, 404);
       }
-      if (op.role !== "SUPER_ADMIN" && snap.data().role === "SUPER_ADMIN") {
+      const existing = snap.data();
+      if (op.role !== "SUPER_ADMIN" && existing.role === "SUPER_ADMIN") {
         return jsonResponse({ error: "Forbidden" }, 403);
       }
-      const fbPassword =
-        String(password).length < 6
-          ? String(password).padEnd(6, "0")
-          : String(password);
+
+      const fbPassword = rawPwd.length < 6 ? rawPwd.padEnd(6, "0") : rawPwd;
       const passwordHash = bcrypt.hashSync(fbPassword, 8);
-      await safeUpdateDoc(ref, { passwordHash });
+      const usernameKey = normalizeUsernameKey(
+        existing.username || existing.name || existing.email,
+      );
+      const preferredEmail =
+        existing.email || `${usernameKey}@mufasatakeaways.local`;
+
+      const prov = await provisionSecondaryAuthAccount(
+        usernameKey,
+        preferredEmail,
+        fbPassword,
+        String(existing.name || existing.username || usernameKey).toUpperCase(),
+        existing.role || "CASHIER",
+      );
+      if (!prov.ok) {
+        return jsonResponse(
+          { error: prov.error || "Failed to update login credentials." },
+          400,
+        );
+      }
+
+      await safeUpdateDoc(ref, {
+        passwordHash,
+        email: prov.authEmail,
+      });
+
+      upsertSyncedUserForOfflineLogin(
+        {
+          id: Number(existing.id),
+          email: prov.authEmail,
+          username: existing.username,
+          name: existing.name,
+          role: existing.role,
+          branch: existing.branch,
+          passwordHash,
+        },
+        fbPassword,
+      );
+
       return jsonResponse({ success: true });
     }
 
     const userIdMatch = /^\/api\/users\/(\d+)$/.exec(pathname);
     if (userIdMatch && method === "PUT") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Updating staff accounts requires an active internet connection." },
+          503,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const targetId = userIdMatch[1];
@@ -2554,36 +2836,57 @@ export async function apiFetch(
         role: role || existing.role,
         branch: branch || existing.branch || "MAIN",
       };
+      const oldKey = normalizeUsernameKey(
+        existing.username || existing.name || existing.email,
+      );
       const existingDomain =
         typeof existing.email === "string" && existing.email.includes("@")
           ? existing.email.split("@")[1]
           : "mufasatakeaways.local";
+      let newKey = oldKey;
       if (username || email) {
-        const cleanUser = String(username || email)
-          .split("@")[0]
-          .toLowerCase()
-          .trim()
-          .replace(/\s+/g, "");
+        const cleanUser = normalizeUsernameKey(username || email);
+        if (!cleanUser) {
+          return jsonResponse(
+            { error: "Username must contain at least one letter or number." },
+            400,
+          );
+        }
+        newKey = cleanUser;
         updates.email = `${cleanUser}@${existingDomain}`;
-        updates.username = String(username || name || cleanUser).toUpperCase();
+        updates.username = String(username || name || cleanUser).trim().toUpperCase();
       }
       let fbPasswordUsed: string | null = null;
       if (password) {
+        const rawPwd = String(password);
         const fbPassword =
-          String(password).length < 6
-            ? String(password).padEnd(6, "0")
-            : String(password);
+          rawPwd.length < 6 ? rawPwd.padEnd(6, "0") : rawPwd;
         fbPasswordUsed = fbPassword;
         updates.passwordHash = bcrypt.hashSync(fbPassword, 8);
       }
-      await safeUpdateDoc(ref, updates);
       if (fbPasswordUsed) {
-        await provisionSecondaryAuthAccount(
+        const prov = await provisionSecondaryAuthAccount(
+          newKey,
           updates.email || existing.email,
           fbPasswordUsed,
-          updates.name,
+          String(updates.name || existing.name || newKey).toUpperCase(),
           updates.role,
         );
+        if (!prov.ok) {
+          return jsonResponse(
+            { error: prov.error || "Failed to update login credentials." },
+            400,
+          );
+        }
+        updates.email = prov.authEmail;
+      } else if (newKey !== oldKey && existing.email) {
+        await upsertStaffLoginDirectory(newKey, existing.email);
+        updates.email = existing.email;
+      }
+
+      await safeUpdateDoc(ref, updates);
+      if (oldKey && newKey && oldKey !== newKey) {
+        await deleteStaffLoginDirectory(oldKey);
       }
       return jsonResponse({ ...existing, ...updates, passwordHash: undefined });
     }
@@ -2611,6 +2914,9 @@ export async function apiFetch(
         return jsonResponse({ error: "Forbidden" }, 403);
       }
       await safeDeleteDoc(ref);
+      await deleteStaffLoginDirectory(
+        target.username || target.name || target.email || "",
+      );
       await writeActivityLog(
         op.id,
         op.name,
@@ -4770,6 +5076,26 @@ export async function apiFetch(
         await setCounterValue(colName, 0);
       }
       await deleteCollectionForOwner("staff_accounts", true);
+      try {
+        const dirQ = query(
+          collection(db, "staff_login_directory"),
+          where("ownerEmail", "==", getOwnerEmail()),
+        );
+        const dirSnap = await getDocsFromServer(dirQ);
+        const dirBatch = writeBatch(db);
+        let dirCount = 0;
+        for (const d of dirSnap.docs) {
+          if (d.id !== "methembe") {
+            dirBatch.delete(doc(db, "staff_login_directory", d.id));
+            dirCount++;
+          }
+        }
+        if (dirCount > 0) {
+          await safeCommitBatch(dirBatch, "staff_login_directory");
+        }
+      } catch {
+        // ignore if staff_login_directory is empty
+      }
 
       const wipeTimestamp = Date.now();
       // Persist wipe & anti-reseed markers so wiped items NEVER come back on reload or from other devices
