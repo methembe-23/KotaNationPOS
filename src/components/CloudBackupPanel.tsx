@@ -15,7 +15,12 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "./AuthContext";
+import { auth } from "../lib/firebase";
 import { clearAllOfflineCaches } from "../lib/offlineSync";
+import {
+  ensureScheduledMidnightBackup,
+  subscribeCloudBackups,
+} from "../lib/firestoreApi";
 
 interface CloudBackupRecord {
   id: number;
@@ -50,7 +55,7 @@ export default function CloudBackupPanel({
 }: {
   onFeedback?: (msg: string, type?: "success" | "error") => void;
 }) {
-  const { fetchWithAuth, user } = useAuth();
+  const { fetchWithAuth, user, token, firebaseAuthLoading } = useAuth();
   const [config, setConfig] = useState<CloudBackupConfig | null>(null);
   const [backups, setBackups] = useState<CloudBackupRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -60,6 +65,9 @@ export default function CloudBackupPanel({
   const [triggerFilter, setTriggerFilter] = useState<"ALL" | "SCHEDULED_MIDNIGHT" | "MANUAL" | "PRE_WIPE">("ALL");
   const [pendingRestore, setPendingRestore] = useState<CloudBackupRecord | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  );
 
   const isSuperAdmin = user?.role === "SUPER_ADMIN";
 
@@ -67,7 +75,23 @@ export default function CloudBackupPanel({
     if (onFeedback) onFeedback(msg, type);
   };
 
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
   const fetchBackups = useCallback(async () => {
+    if (firebaseAuthLoading) return;
+    if (!auth.currentUser && (!token || token.startsWith("offline-token"))) {
+      setLoading(false);
+      return;
+    }
     try {
       const res = await fetchWithAuth("/api/backups");
       if (res.ok) {
@@ -80,19 +104,46 @@ export default function CloudBackupPanel({
     } finally {
       setLoading(false);
     }
-  }, [fetchWithAuth]);
+  }, [fetchWithAuth, firebaseAuthLoading, token]);
 
   useEffect(() => {
+    if (firebaseAuthLoading) return;
+    let unsubscribe: (() => void) | undefined;
+
+    if (
+      auth.currentUser &&
+      user &&
+      ["ADMIN", "SUPER_ADMIN"].includes(user.role)
+    ) {
+      unsubscribe = subscribeCloudBackups((payload) => {
+        setConfig(payload.config);
+        setBackups(payload.backups);
+        setLoading(false);
+      });
+      if (isOnline) {
+        ensureScheduledMidnightBackup()
+          .then((ran) => {
+            if (ran) void fetchBackups();
+          })
+          .catch(() => {});
+      }
+    }
+
     fetchBackups();
     const onSynced = () => fetchBackups();
     window.addEventListener("kota-data-synced", onSynced);
-    return () => window.removeEventListener("kota-data-synced", onSynced);
-  }, [fetchBackups]);
+    return () => {
+      window.removeEventListener("kota-data-synced", onSynced);
+      if (unsubscribe) unsubscribe();
+    };
+  }, [fetchBackups, user, token, firebaseAuthLoading, isOnline]);
 
   const totalVaultBytes = useMemo(
     () => backups.reduce((sum, b) => sum + (Number(b.sizeBytes) || 0), 0),
     [backups],
   );
+
+  const latestBackup = backups[0] || null;
 
   const filteredBackups = useMemo(() => {
     if (triggerFilter === "ALL") return backups;
@@ -211,6 +262,27 @@ export default function CloudBackupPanel({
   };
 
   const retentionDays = config?.retentionDays || 30;
+  const isSyncing = loading || runningBackup || restoring;
+  const viewButtonLabel = loading
+    ? "Syncing Backups..."
+    : runningBackup
+      ? "Updating Vault..."
+      : restoring
+        ? "Restoring Vault..."
+        : backups.length === 0
+          ? "No Backups Yet"
+          : showVaultModal
+            ? "Vault Open"
+            : "View All Backups";
+  const viewButtonTooltip = latestBackup
+    ? `Latest: ${
+        latestBackup.triggerType === "SCHEDULED_MIDNIGHT"
+          ? "Midnight Auto"
+          : latestBackup.triggerType === "PRE_WIPE"
+            ? "Pre-Wipe Safety"
+            : "Manual"
+      } (${latestBackup.backupDate}) • ${backups.length} snapshot${backups.length === 1 ? "" : "s"} (${formatBytes(totalVaultBytes)})`
+    : "Open Cloud Backup Vault to create or inspect snapshots";
 
   return (
     <>
@@ -262,17 +334,38 @@ export default function CloudBackupPanel({
 
             <button
               type="button"
+              title={viewButtonTooltip}
               onClick={() => {
                 setTriggerFilter("ALL");
                 setShowVaultModal(true);
                 fetchBackups();
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer shadow-xs transition-colors"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-white text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer shadow-xs transition-all ${
+                backups.length === 0 && !loading
+                  ? "bg-neutral-700 hover:bg-neutral-600"
+                  : showVaultModal
+                    ? "bg-sky-700 ring-2 ring-sky-400/50"
+                    : "bg-sky-600 hover:bg-sky-700"
+              }`}
             >
-              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>View All Backups</span>
-              <span className="px-1.5 py-0.5 rounded bg-black/20 font-mono text-[10px] tabular-nums">
-                {loading ? "…" : backups.length}
+              {isSyncing ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{viewButtonLabel}</span>
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/25 font-mono text-[10px] tabular-nums">
+                {!loading && isOnline && backups.length > 0 && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"
+                    aria-hidden="true"
+                  />
+                )}
+                {loading
+                  ? "…"
+                  : backups.length > 0
+                    ? `${backups.length} · ${formatBytes(totalVaultBytes)}`
+                    : "0"}
               </span>
             </button>
           </div>
@@ -420,8 +513,19 @@ export default function CloudBackupPanel({
                   Loading cloud snapshots...
                 </div>
               ) : filteredBackups.length === 0 ? (
-                <div className="p-10 text-center text-xs text-neutral-400">
-                  No cloud snapshots found in this category for the past {retentionDays} days.
+                <div className="p-10 text-center text-xs text-neutral-400 space-y-2">
+                  <p>
+                    No cloud snapshots found in this category for the past {retentionDays} days.
+                  </p>
+                  {triggerFilter !== "ALL" && backups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTriggerFilter("ALL")}
+                      className="text-sky-500 hover:underline font-bold cursor-pointer"
+                    >
+                      Show all {backups.length} backup{backups.length === 1 ? "" : "s"}
+                    </button>
+                  )}
                 </div>
               ) : (
                 filteredBackups.map((b) => (

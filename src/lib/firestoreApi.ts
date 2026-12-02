@@ -513,6 +513,7 @@ export function clearRealtimeListeners(): void {
     }
   }
   activeRealtimeListeners.clear();
+  midnightBackupConfirmedDate = null;
   invalidateCollectionCache();
 }
 
@@ -821,6 +822,86 @@ export function subscribeStockMovements(
   });
   const u2 = subscribeToStoreCollection("inventory_items", (rows) => {
     latestInv = rows;
+    emit();
+  });
+
+  return () => {
+    u1();
+    u2();
+  };
+}
+
+export function subscribeCloudBackups(
+  onUpdate: (payload: {
+    config: {
+      autoBackupEnabled: boolean;
+      lastBackupAt: string | null;
+      lastMidnightBackupDate: string | null;
+      nextMidnightAt: string;
+      retentionDays: number;
+      scheduleLabel: string;
+    };
+    backups: Array<{
+      id: number;
+      backupDate: string;
+      triggerType: string;
+      status: string;
+      storageTarget: string;
+      checksum: string;
+      sizeBytes: number;
+      recordCounts: Record<string, number>;
+      createdBy: string;
+      createdAt: string;
+    }>;
+  }) => void,
+): () => void {
+  let latestSettings: any[] | null = null;
+  let latestBackups: any[] | null = null;
+
+  const emit = () => {
+    if (latestSettings === null || latestBackups === null) return;
+    const map = new Map(latestSettings.map((r) => [r.key, r.value]));
+    const now = new Date();
+    const nextMid = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 1,
+      0,
+      0,
+      0,
+      0,
+    );
+    const sorted = [...latestBackups].sort((a, b) => Number(b.id) - Number(a.id));
+    onUpdate({
+      config: {
+        autoBackupEnabled: map.get("auto_backup_enabled") !== "false",
+        lastBackupAt: map.get("last_cloud_backup_at") || null,
+        lastMidnightBackupDate: map.get("last_midnight_backup_date") || null,
+        nextMidnightAt: nextMid.toISOString(),
+        retentionDays: CLOUD_BACKUP_RETENTION_DAYS,
+        scheduleLabel: "Daily at 00:00 (Midnight)",
+      },
+      backups: sorted.map((b) => ({
+        id: Number(b.id),
+        backupDate: String(b.backupDate || ""),
+        triggerType: String(b.triggerType || "MANUAL"),
+        status: String(b.status || "COMPLETED"),
+        storageTarget: String(b.storageTarget || "CLOUD_FIRESTORE_VAULT"),
+        checksum: String(b.checksum || ""),
+        sizeBytes: Number(b.sizeBytes || 0),
+        recordCounts: b.recordCounts || {},
+        createdBy: String(b.createdBy || "SYSTEM"),
+        createdAt: toIso(b.createdAt),
+      })),
+    });
+  };
+
+  const u1 = subscribeToStoreCollection("app_settings", (rows) => {
+    latestSettings = rows;
+    emit();
+  });
+  const u2 = subscribeToStoreCollection("cloud_backups", (rows) => {
+    latestBackups = rows;
     emit();
   });
 
@@ -2278,9 +2359,60 @@ function buildAnalyticsAndFinancials(
   };
 }
 
+const CLOUD_BACKUP_RETENTION_DAYS = 30;
+let scheduledMidnightBackupInFlight: Promise<boolean> | null = null;
+let midnightBackupConfirmedDate: string | null = null;
+
+async function pruneExpiredFirestoreBackups(existingBackups?: any[]): Promise<number> {
+  try {
+    const ownerEmail = getOwnerEmail();
+    let backups = existingBackups;
+    if (!backups) {
+      const snap = await getDocsFromServer(
+        query(collection(db, "cloud_backups"), where("ownerEmail", "==", ownerEmail)),
+      );
+      backups = snap.docs.map((d) => ({ ...d.data(), _docId: d.id }));
+    }
+    const cutoffMs =
+      Date.now() - CLOUD_BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    const expiredIds: string[] = [];
+    for (const b of backups) {
+      let ts = NaN;
+      const iso = toIso(b.createdAt, "");
+      if (iso) {
+        ts = Date.parse(iso);
+      }
+      if (!Number.isFinite(ts) && typeof b.backupDate === "string") {
+        const bounds = parseLocalDayBounds(b.backupDate);
+        if (bounds) ts = bounds.end.getTime();
+      }
+      if (Number.isFinite(ts) && ts > 0 && ts < cutoffMs) {
+        const docId = String(b._docId ?? b.id ?? "").trim();
+        if (docId) expiredIds.push(docId);
+      }
+    }
+    if (expiredIds.length === 0) return 0;
+
+    const CHUNK = 400;
+    for (let i = 0; i < expiredIds.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const docId of expiredIds.slice(i, i + CHUNK)) {
+        batch.delete(doc(db, "cloud_backups", docId));
+      }
+      await safeCommitBatch(batch, "cloud_backups");
+    }
+    invalidateCollectionCache("cloud_backups");
+    return expiredIds.length;
+  } catch (err) {
+    console.warn("Cloud backup retention pruning warning:", err);
+    return 0;
+  }
+}
+
 async function runCloudBackupSnapshot(
   triggerType: "SCHEDULED_MIDNIGHT" | "MANUAL" | "PRE_WIPE",
   createdBy: string,
+  options?: { existingBackups?: any[] },
 ) {
   const ownerEmail = getOwnerEmail();
   const now = new Date();
@@ -2296,16 +2428,24 @@ async function runCloudBackupSnapshot(
     expenseRows,
     balanceRows,
     feedbackRows,
+    serverBackups,
   ] = await Promise.all([
-    listCollectionDocs("app_settings"),
-    listCollectionDocs("staff_accounts"),
-    listCollectionDocs("inventory_items"),
-    listCollectionDocs("stock_movements"),
-    listCollectionDocs("pos_transactions"),
-    listCollectionDocs("pos_transaction_items"),
-    listCollectionDocs("expenses"),
-    listCollectionDocs("balance_sheet_entries"),
-    listCollectionDocs("customer_feedback"),
+    listCollectionDocs("app_settings", { forceFresh: true }),
+    listCollectionDocs("staff_accounts", { forceFresh: true }),
+    listCollectionDocs("inventory_items", { forceFresh: true }),
+    listCollectionDocs("stock_movements", { forceFresh: true }),
+    listCollectionDocs("pos_transactions", { forceFresh: true }),
+    listCollectionDocs("pos_transaction_items", { forceFresh: true }),
+    listCollectionDocs("expenses", { forceFresh: true }),
+    listCollectionDocs("balance_sheet_entries", { forceFresh: true }),
+    listCollectionDocs("customer_feedback", { forceFresh: true }),
+    options?.existingBackups
+      ? Promise.resolve(options.existingBackups)
+      : getDocsFromServer(
+          query(collection(db, "cloud_backups"), where("ownerEmail", "==", ownerEmail)),
+        )
+          .then((snap) => snap.docs.map((d) => ({ ...d.data(), _docId: d.id })))
+          .catch(() => [] as any[]),
   ]);
 
   const sanitizedUsers = staffRows.map((u) => ({
@@ -2354,7 +2494,22 @@ async function runCloudBackupSnapshot(
   const snapshotJson = JSON.stringify(snapshotPayload);
   const checksum = await sha256Hex(snapshotJson);
   const sizeBytes = new Blob([snapshotJson]).size;
-  const id = await nextId("cloud_backups");
+
+  const maxExistingId = serverBackups.reduce(
+    (max, b) => Math.max(max, Number(b.id) || 0),
+    0,
+  );
+  let id: number;
+  try {
+    const counterId = await nextId("cloud_backups");
+    id = Math.max(counterId, maxExistingId + 1);
+    if (id > counterId) {
+      void setCounterValue("cloud_backups", id).catch(() => {});
+    }
+  } catch {
+    id = maxExistingId + 1;
+    void setCounterValue("cloud_backups", id).catch(() => {});
+  }
 
   try {
     await setDoc(doc(db, "cloud_backups", String(id)), {
@@ -2379,7 +2534,10 @@ async function runCloudBackupSnapshot(
   await upsertSetting("last_cloud_backup_at", now.toISOString());
   if (triggerType === "SCHEDULED_MIDNIGHT") {
     await upsertSetting("last_midnight_backup_date", backupDate);
+    midnightBackupConfirmedDate = backupDate;
   }
+
+  await pruneExpiredFirestoreBackups(serverBackups);
 
   return {
     id,
@@ -2393,6 +2551,197 @@ async function runCloudBackupSnapshot(
     createdBy,
     createdAt: now.toISOString(),
   };
+}
+
+function getActiveOperatorSafe(): ActiveOperator | null {
+  if (!auth.currentUser) return null;
+  if (activeOperatorOverride) return activeOperatorOverride;
+  const savedUserStr = safeStorage.getItem("user");
+  if (savedUserStr) {
+    try {
+      const parsed = JSON.parse(savedUserStr);
+      if (parsed?.role) {
+        return {
+          id: Number(parsed.id) || 1,
+          email: parsed.email || auth.currentUser.email || "",
+          name: parsed.name || parsed.username || "Operator",
+          username: (parsed.username || parsed.name || "OPERATOR").toUpperCase(),
+          role: parsed.role,
+          branch: parsed.branch || "MAIN",
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const lower = auth.currentUser.email?.toLowerCase() || "";
+  if (lower === BOOTSTRAPPED_ADMIN_EMAIL || lower === SUPER_ADMIN_STAFF_EMAIL) {
+    return {
+      id: 1,
+      email: auth.currentUser.email || SUPER_ADMIN_STAFF_EMAIL,
+      name: auth.currentUser.displayName || "Methembe (Super Admin)",
+      username: "METHEMBE",
+      role: "SUPER_ADMIN",
+      branch: "MAIN",
+    };
+  }
+  if (lower === MANAGER_STAFF_EMAIL) {
+    return {
+      id: 2,
+      email: auth.currentUser.email || MANAGER_STAFF_EMAIL,
+      name: auth.currentUser.displayName || "Nokuthaba (Manager)",
+      username: "NOKUTHABA",
+      role: "ADMIN",
+      branch: "MAIN",
+    };
+  }
+  return null;
+}
+
+/**
+ * Ensures the daily automated midnight cloud backup runs cleanly whenever:
+ *  - An Admin/Super Admin terminal crosses 00:00 (runs right before midnight sign-out), OR
+ *  - An Admin/Super Admin opens the app, signs in, wakes a terminal, or reconnects online on a new day.
+ * Uses a Firestore transaction on app_settings/last_midnight_backup_date so multiple devices
+ * never duplicate today's SCHEDULED_MIDNIGHT snapshot.
+ */
+export async function ensureScheduledMidnightBackup(options?: {
+  forceCheck?: boolean;
+  operator?: ActiveOperator | null;
+}): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  if (!auth.currentUser) return false;
+
+  const op = options?.operator ?? getActiveOperatorSafe();
+  if (!op || !["SUPER_ADMIN", "ADMIN"].includes(op.role)) {
+    return false;
+  }
+
+  const todayStr = getLocalTodayStr(new Date());
+  if (!options?.forceCheck && midnightBackupConfirmedDate === todayStr) {
+    return false;
+  }
+
+  if (scheduledMidnightBackupInFlight) {
+    return scheduledMidnightBackupInFlight;
+  }
+
+  scheduledMidnightBackupInFlight = (async () => {
+    const ownerEmail = getOwnerEmail();
+    try {
+      const autoSnap = await getDocFromServer(
+        doc(db, "app_settings", "auto_backup_enabled"),
+      );
+      if (autoSnap.exists() && String(autoSnap.data()?.value) === "false") {
+        return false;
+      }
+
+      const lastSnap = await getDocFromServer(
+        doc(db, "app_settings", "last_midnight_backup_date"),
+      );
+      if (lastSnap.exists() && String(lastSnap.data()?.value) === todayStr) {
+        midnightBackupConfirmedDate = todayStr;
+        return false;
+      }
+
+      const backupSnap = await getDocsFromServer(
+        query(collection(db, "cloud_backups"), where("ownerEmail", "==", ownerEmail)),
+      );
+      const existingBackups = backupSnap.docs.map((d) => ({
+        ...d.data(),
+        _docId: d.id,
+      }));
+      const alreadyDoneToday = existingBackups.some(
+        (b: any) =>
+          b.triggerType === "SCHEDULED_MIDNIGHT" &&
+          b.backupDate === todayStr &&
+          b.status === "COMPLETED",
+      );
+      if (alreadyDoneToday) {
+        await upsertSetting("last_midnight_backup_date", todayStr).catch(() => {});
+        midnightBackupConfirmedDate = todayStr;
+        return false;
+      }
+
+      const claimRef = doc(db, "app_settings", "last_midnight_backup_date");
+      let previousVal: string | null = null;
+      let claimed = false;
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(claimRef);
+        const currentVal = snap.exists()
+          ? String(snap.data()?.value ?? "")
+          : null;
+        if (currentVal === todayStr) {
+          claimed = false;
+          return;
+        }
+        previousVal = currentVal;
+        claimed = true;
+        if (snap.exists()) {
+          tx.update(claimRef, {
+            value: todayStr,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(claimRef, {
+            key: "last_midnight_backup_date",
+            value: todayStr,
+            ownerEmail,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+
+      if (!claimed) {
+        midnightBackupConfirmedDate = todayStr;
+        return false;
+      }
+
+      try {
+        const backup = await runCloudBackupSnapshot(
+          "SCHEDULED_MIDNIGHT",
+          "SYSTEM_MIDNIGHT_SCHEDULER",
+          { existingBackups },
+        );
+        midnightBackupConfirmedDate = todayStr;
+        await writeActivityLog(
+          op.id,
+          op.name,
+          "CLOUD_BACKUP_MIDNIGHT",
+          `Automated midnight cloud backup #${backup.id} (${backup.backupDate}, ${backup.sizeBytes} bytes)`,
+        );
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("kota-data-synced"));
+        }
+        return true;
+      } catch (snapErr) {
+        // Release lock so next online check / login retries today's midnight backup
+        try {
+          if (previousVal === null) {
+            await deleteDoc(claimRef);
+          } else {
+            await updateDoc(claimRef, {
+              value: previousVal,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          invalidateCollectionCache("app_settings");
+        } catch {
+          // ignore rollback error
+        }
+        console.error("Automated midnight cloud backup failed:", snapErr);
+        return false;
+      }
+    } catch (err) {
+      console.warn("Automated midnight cloud backup check skipped:", err);
+      return false;
+    }
+  })().finally(() => {
+    scheduledMidnightBackupInFlight = null;
+  });
+
+  return scheduledMidnightBackupInFlight;
 }
 
 async function deleteCollectionForOwner(colName: string, excludeSuperAdmin = false) {
@@ -4848,8 +5197,8 @@ export async function apiFetch(
       const op = requireStaffAuth();
       requireAdminRole(op);
       const [settingsRows, backups] = await Promise.all([
-        listCollectionDocs("app_settings"),
-        listCollectionDocs("cloud_backups"),
+        listCollectionDocs("app_settings", { forceFresh: true }),
+        listCollectionDocs("cloud_backups", { forceFresh: true }),
       ]);
       const map = new Map(settingsRows.map((r) => [r.key, r.value]));
       const now = new Date();
@@ -4869,7 +5218,7 @@ export async function apiFetch(
           lastBackupAt: map.get("last_cloud_backup_at") || null,
           lastMidnightBackupDate: map.get("last_midnight_backup_date") || null,
           nextMidnightAt: nextMid.toISOString(),
-          retentionDays: 30,
+          retentionDays: CLOUD_BACKUP_RETENTION_DAYS,
           scheduleLabel: "Daily at 00:00 (Midnight)",
         },
         backups: backups.map((b) => ({
@@ -4888,6 +5237,12 @@ export async function apiFetch(
     }
 
     if (pathname === "/api/backups/run" && method === "POST") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Offline — cloud backup requires an internet connection." },
+          503,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const backup = await runCloudBackupSnapshot("MANUAL", op.name);
@@ -4901,6 +5256,12 @@ export async function apiFetch(
     }
 
     if (pathname === "/api/backups/config" && method === "POST") {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return jsonResponse(
+          { error: "Offline — backup schedule changes require an internet connection." },
+          503,
+        );
+      }
       const op = requireStaffAuth();
       requireAdminRole(op);
       const enabled = Boolean(body?.autoBackupEnabled);
@@ -4911,7 +5272,16 @@ export async function apiFetch(
         "CLOUD_BACKUP_CONFIG",
         `${enabled ? "Enabled" : "Disabled"} automated midnight cloud backups`,
       );
-      const settingsRows = await listCollectionDocs("app_settings");
+      if (enabled) {
+        midnightBackupConfirmedDate = null;
+        void ensureScheduledMidnightBackup({
+          forceCheck: true,
+          operator: op,
+        }).catch(() => {});
+      }
+      const settingsRows = await listCollectionDocs("app_settings", {
+        forceFresh: true,
+      });
       const map = new Map(settingsRows.map((r) => [r.key, r.value]));
       const now = new Date();
       const nextMid = new Date(
@@ -4930,7 +5300,7 @@ export async function apiFetch(
           lastBackupAt: map.get("last_cloud_backup_at") || null,
           lastMidnightBackupDate: map.get("last_midnight_backup_date") || null,
           nextMidnightAt: nextMid.toISOString(),
-          retentionDays: 30,
+          retentionDays: CLOUD_BACKUP_RETENTION_DAYS,
           scheduleLabel: "Daily at 00:00 (Midnight)",
         },
       });

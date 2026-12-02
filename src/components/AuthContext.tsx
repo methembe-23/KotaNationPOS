@@ -16,6 +16,7 @@ import {
   apiFetch,
   clearRealtimeListeners,
   ensureAuthenticatedUserProfile,
+  ensureScheduledMidnightBackup,
   seedDefaultDataInFirestore,
   setActivePosOperator,
   subscribeDbWipeMarker,
@@ -211,6 +212,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const isSigningOutRef = useRef<boolean>(false);
   const signOutPromiseRef = useRef<Promise<void> | null>(null);
   const interactiveLoginRef = useRef<boolean>(false);
+  const midnightLogoutInProgressRef = useRef<boolean>(false);
 
   const performFirebaseSignOut = useCallback(async () => {
     if (signOutPromiseRef.current) return signOutPromiseRef.current;
@@ -644,6 +646,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             }
           })
           .catch(() => {});
+        if (normalized && ["ADMIN", "SUPER_ADMIN"].includes(normalized.role)) {
+          void ensureScheduledMidnightBackup({ forceCheck: true }).catch(() => {});
+        }
       }
     },
     [],
@@ -720,6 +725,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             seedDefaultDataInFirestore().catch((err) =>
               console.error("Firestore seed warning:", err),
             );
+            void ensureScheduledMidnightBackup().catch(() => {});
           }
           // Seed complete staff directory for offline login on first online connection
           syncAllStaffForOfflineLogin()
@@ -794,6 +800,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
                 }
               })
               .catch(() => {});
+            void ensureScheduledMidnightBackup({ forceCheck: true }).catch(() => {});
           }
         }
       } catch {
@@ -811,6 +818,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             }
           })
           .catch(() => {});
+        void ensureScheduledMidnightBackup({ forceCheck: true }).catch(() => {});
       }
     };
     window.addEventListener("online", handleOnlineReconnect);
@@ -866,13 +874,38 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       const loginDate = safeStorage.getItem(SESSION_LOGIN_DATE_KEY);
       const currentDate = getLocalDateString(new Date());
       if (loginDate && loginDate !== currentDate) {
-        logoutState(
-          "Daily 00:00 hrs automatic sign-out completed. Please sign in to start a new shift.",
-        );
+        if (midnightLogoutInProgressRef.current) return;
+        midnightLogoutInProgressRef.current = true;
+        const finishLogout = () => {
+          midnightLogoutInProgressRef.current = false;
+          logoutState(
+            "Daily 00:00 hrs automatic sign-out completed. Please sign in to start a new shift.",
+          );
+        };
+        const isOnlineAdmin =
+          (user?.role === "ADMIN" || user?.role === "SUPER_ADMIN") &&
+          Boolean(auth.currentUser) &&
+          (typeof navigator === "undefined" || navigator.onLine !== false);
+        if (isOnlineAdmin) {
+          Promise.race([
+            ensureScheduledMidnightBackup({ forceCheck: true }).catch(() => false),
+            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000)),
+          ]).finally(finishLogout);
+        } else {
+          finishLogout();
+        }
         return;
       }
       // Advance monotonic clock & verify cached license cannot be bypassed offline
       evaluateAndEnforceOfflineLicense().catch(() => {});
+      // Ensure daily automated midnight cloud backup runs if pending
+      if (
+        (user?.role === "ADMIN" || user?.role === "SUPER_ADMIN") &&
+        auth.currentUser &&
+        (typeof navigator === "undefined" || navigator.onLine !== false)
+      ) {
+        ensureScheduledMidnightBackup().catch(() => {});
+      }
     };
 
     // Exact timer to next local 00:00:00
@@ -900,12 +933,13 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     document.addEventListener("visibilitychange", onVisibilityOrFocus);
 
     return () => {
+      midnightLogoutInProgressRef.current = false;
       window.clearTimeout(midnightTimeout);
       window.clearInterval(periodicGuard);
       window.removeEventListener("focus", onVisibilityOrFocus);
       document.removeEventListener("visibilitychange", onVisibilityOrFocus);
     };
-  }, [isAuthenticated, logoutState, evaluateAndEnforceOfflineLicense]);
+  }, [isAuthenticated, user?.role, logoutState, evaluateAndEnforceOfflineLicense]);
 
   // 2. 30-Minute Inactivity Auto-Logout with 10-Second Countdown
   useEffect(() => {
